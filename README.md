@@ -2,12 +2,14 @@
 
 **pit** lets you work with a directory tree made of several git repositories as if it were one.
 
-List the repositories in a `pit-externals.json` at the top of the tree. `pit sync` clones each into its subdirectory, and from then on
-pit runs the everyday git operations across all of them: one `pit status`, one `pit commit` with the same message in every or some of the repos with changes, one `pit push`.
+List the repositories in a `pit-externals.json` at the top of the tree. `pit sync` clones each into
+its subdirectory, and from then on pit runs the everyday git operations across all of them: one `pit status`,
+one `pit commit` with the same message in every or some of the repos with changes, one `pit push`.
 
 - Each external stays a plain clone. `cd` into it and use git directly whenever you like.
-- pit adds no remotes, hooks or refs and never rewrites history. The only thing it writes into a repo are the ignore entries that keep
-  the externals' clones out of it. Everything else is commands you could have typed yourself.
+- pit adds no remotes, hooks or refs and never rewrites remote history. The only thing it writes into a repo
+  are the ignore entries that keep the externals' clones out of it. Everything else is commands you could
+  have typed yourself.
 - A single native binary with no dependencies besides git.
 
 ## Installation
@@ -96,7 +98,7 @@ owning those paths remain.
 | Command | What it does |
 |---|---|
 | `pit sync` | Clone missing externals, check existing ones, keep them out of the repos holding them |
-| `pit list` | A table of the externals: path, branch, groups, whether they are cloned, URL |
+| `pit list` | A table of the externals: path, reference branch, HEAD, groups, whether they are cloned, URL |
 | `pit tree` | The externals in the directory tree, with their sibling directories |
 | `pit status [--fetch]` | Branch, ahead/behind and changed files per repo |
 | `pit diff [<options>]` | The diffs of all repos, as one diff of the whole tree |
@@ -115,8 +117,9 @@ owning those paths remain.
 | `pit graph [<log options>] [<revision>...] [-- <path>...]` | The history of the repo you are in, as `git log --graph` draws it |
 | `pit changes <commit> [<revision>] [-- <path>...]` | The files a commit changed, or that differ between it and another revision |
 | `pit fetch` | Fetch all repos |
-| `pit pull` | Pull all repos that have an upstream |
+| `pit pull` | Pull all repos that have an upstream, skipping externals that aren't on their reference branch |
 | `pit push [-n] [-i \| -y]` | Show what each repo would push, new tags included, ask repo by repo, then push |
+| `pit refreset [-n \| -y]` | Make the externals' clones fresh checkouts of their reference branch, after showing what is lost and asking |
 | `pit tag` | The latest tag of each repo and the commits since |
 | `pit tag -r <repo> <name>` | Tag HEAD of the selected repos |
 | `pit pushtag [-i \| -y] -r <repo> <name>` | Tag, then push as `pit push` does |
@@ -380,6 +383,8 @@ to   3c4d5e6 Merge branch 'feature/x'
 - `pit pull` runs `git pull` in every repo that has an upstream, honoring your git config (`pull.rebase`, `pull.ff`) and the options
   you pass (`--rebase`, `--ff-only`, ...). A repo that fails, e.g. with a conflict, doesn't stop the others; the summary lists it, and
   you resolve it there with git.
+- An external that isn't on its reference branch, the `branch` its config sets, is skipped with a warning. Naming what to pull
+  (`pit pull -r app origin feature/x`) pulls it anyway.
 
 ### `pit push`
 
@@ -425,6 +430,49 @@ Whether pit asks:
 wasn't. pit exits with an error whenever a repo was left out because of a problem, so a partial push never looks complete.
 
 `-n` (`--dry-run`) shows the plan only.
+
+### `pit refreset`
+
+Makes the clones of the externals fresh checkouts of their reference branch, as origin has it, whatever is going on in them. It is for
+getting back to a known state, and it throws work away, so it shows what is lost first and asks:
+
+```
+$ pit refreset
+─── app ────────────────────────────────────────────────────────────────────────
+feature/x
+  switches to main at origin/main; feature/x stays as it is
+  discards the changes to 2 tracked files
+  deletes 14 untracked or ignored paths
+
+─── core (libs/core) ───────────────────────────────────────────────────────────
+main  ↑1 ↓2
+  resets to origin/main (2 new commits)
+  discards the changes to 1 tracked file
+  drops 1 commit of main that origin/main doesn't have:
+    1a2b3c4 Try something
+
+─── util (libs/util) ───────────────────────────────────────────────────────────
+main  ↓1
+  fast-forwards to origin/main (1 new commit)
+  nothing is lost
+
+2 more externals already like a fresh checkout
+Reset 3 externals as shown? [y,N]
+```
+
+The first line is what the clone has checked out, with ↑ and ↓ for the commits it is ahead of and behind origin, as in `pit status`.
+
+In each external, one by one: it ends a merge, rebase, cherry-pick, revert, `git am` or bisect in progress, checks out the reference
+branch as origin has it (`git checkout -f -B main origin/main`, then `git reset --hard`), makes `origin/main` its upstream, and deletes
+everything git doesn't track (`git clean -ffdx`): untracked and ignored files, build output, and git repos inside that aren't externals.
+The externals inside an external are kept, and so are other local branches, stashes and tags. Commits that are on no branch any more
+can still be found in `git reflog` for a while.
+
+- It fetches just the reference branch from origin first, whatever the clone's fetch configuration. Before anything is reset, pit checks
+  every external: origin must be the configured URL, it must have the reference branch, the branch must not be checked out in another
+  worktree, and no git may hold the index lock. A problem anywhere resets nothing.
+- `-n` (`--dry-run`) shows the plan only, `-y` (`--yes`) resets without asking. Without an answer on stdin nothing is reset.
+- The root repo is never reset; select externals with `-r` and `-g`. Externals that aren't cloned are left to `pit sync`.
 
 ### `pit tag`, `pit pushtag`
 
@@ -485,7 +533,7 @@ pit each stash
 | `externals.<name>` | Name used with `-r` and in output; letters, digits, `.`, `_`, `-` |
 | `url` | Clone URL (required) |
 | `path` | Directory relative to the root, with forward slashes (required) |
-| `branch` | Branch `pit sync` checks out, and that `pit status` expects (optional) |
+| `branch` | The reference branch: `pit sync` checks it out, `pit status` expects it, `pit pull` pulls only there (optional) |
 | `groups` | The groups the external belongs to, for `-g` (optional) |
 
 - The externals keep the order they have in the file.
@@ -600,7 +648,8 @@ recorded against the repos before acting on it. A `lock` left behind by a pit th
 - **No pinning.** The root repo doesn't record which commits of the externals belong together; externals follow their branches. A fresh
   `pit sync` gives you the current tip of every external, not a reproducible snapshot.
 - **No atomicity** across repos for commit, pull or push, only checks up front that catch the foreseeable failures.
-- **No branch management** beyond reporting; `pit each -- switch ...` does the job.
+- **No branch management** beyond reporting and `pit refreset` going back to the reference branch; `pit each -- switch ...` does the
+  job.
 - **No special handling** for Git LFS, submodules or hooks. Each clone has its own setup, and git deals with it.
 
 ## Development

@@ -307,8 +307,8 @@ func externalsSummary(exts []*workspace.Repo) string {
 	return summary
 }
 
-// cmdList shows the root directory, the selected externals in a table with path, branch, groups, whether they are cloned and URL, and a
-// summary.
+// cmdList shows the root directory, the selected externals in a table with path, reference branch, HEAD, groups, whether they are cloned
+// and URL, and a summary.
 func cmdList(w *workspace.Workspace, args []string) error {
 	repos, err := selection(w, "list", args)
 	if err != nil {
@@ -330,15 +330,16 @@ func cmdList(w *workspace.Workspace, args []string) error {
 	if showPath {
 		titles = append(titles, "Path")
 	}
-	titles = append(titles, "Branch")
+	titles = append(titles, "Reference", "HEAD")
 	if showGroups {
 		titles = append(titles, "Groups")
 	}
 	titles = append(titles, "State", "URL")
 
+	heads := workspace.Parallel(repos, headLabel)
 	var exts []*workspace.Repo
 	var rows [][]string
-	for _, r := range repos {
+	for i, r := range repos {
 		if r.IsRoot() {
 			fmt.Println(ui.BoldCyan(r.Label()) + " " + w.Root)
 			continue
@@ -347,11 +348,11 @@ func cmdList(w *workspace.Workspace, args []string) error {
 		if showPath {
 			row = append(row, r.Path)
 		}
-		row = append(row, ui.Green(r.Ext.Branch))
+		row = append(row, ui.Green(r.Ext.Branch), heads[i])
 		if showGroups {
 			row = append(row, ui.Cyan(strings.Join(r.Ext.Groups, ", ")))
 		}
-		rows = append(rows, append(row, cloneState(r), r.Ext.URL))
+		rows = append(rows, append(row, cloneState(r), middleEllipsis(r.Ext.URL, maxURLWidth)))
 		exts = append(exts, r)
 	}
 	if len(exts) == 0 {
@@ -360,4 +361,38 @@ func cmdList(w *workspace.Workspace, args []string) error {
 	ui.Table(titles, rows)
 	fmt.Println(externalsSummary(exts))
 	return nil
+}
+
+// headLabel shows what an external's clone has checked out: its branch, green if it is the reference branch, else yellow; or, for a
+// detached HEAD, the tag or else the commit there, in red. It is empty for an external that isn't cloned.
+func headLabel(r *workspace.Repo) string {
+	if r.IsRoot() || !r.Cloned() {
+		return ""
+	}
+	if branch, err := git.Output(r.Dir, "symbolic-ref", "-q", "--short", "HEAD"); err == nil {
+		if branch == r.Ext.Branch {
+			return ui.Green(branch)
+		}
+		return ui.Yellow(branch)
+	}
+	at, err := git.Output(r.Dir, "describe", "--tags", "--exact-match", "HEAD")
+	if err != nil {
+		if at, err = git.Output(r.Dir, "rev-parse", "--short", "HEAD"); err != nil {
+			return ui.Red("(unreadable)")
+		}
+	}
+	return ui.Red(at + " (detached)")
+}
+
+// maxURLWidth is how many characters of a URL pit list shows.
+const maxURLWidth = 60
+
+// middleEllipsis shortens s to n characters by replacing its middle with "…", so that both the host and the repo name stay visible.
+func middleEllipsis(s string, n int) string {
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	head := n / 2
+	return string(runes[:head]) + "…" + string(runes[len(runes)-(n-1-head):])
 }

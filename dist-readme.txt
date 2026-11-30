@@ -36,7 +36,8 @@ the other's .git/info/exclude, which leaves the other's history alone.
 
 Commands:
   sync                        Clone missing externals, update .gitignore
-  list                        Show the externals
+  list                        Show the externals: reference branch, HEAD,
+                              whether they are cloned, URL
   tree                        Show the externals in their directory tree
   status [--fetch]            Branch, ahead/behind and changes per repo
   diff [<git diff options>]   Diffs of all repos as one diff
@@ -68,7 +69,8 @@ Commands:
   changes <commit> [<revision>]
                               The files the commit changed, or that differ
                               between it and the revision (e.g. HEAD)
-  fetch | pull
+  fetch | pull                pull skips externals that aren't on their
+                              reference branch (the configured "branch")
   push [-n] [-i | -y]         Show what each repo would push, ask repo by
                               repo, then push. Asking is on unless
                               "settings": {"confirmPush": false}; -y skips
@@ -76,6 +78,12 @@ Commands:
                               its upstream is skipped when asking; without
                               asking, it stops the whole push. New tags on
                               the pushed branch go along.
+  refreset [-n | -y]          Make the externals' clones fresh checkouts of
+                              their reference branch as origin has it:
+                              ends merges and rebases, discards changes
+                              and commits origin lacks, deletes untracked
+                              and ignored files; externals inside stay.
+                              Shows what is lost and asks first.
   tag                         Latest tag and commits since, per repo
   tag -r <repo> <name>        Tag HEAD of the selected repos
   pushtag -r <repo> <name>    Tag, then push as pit push does

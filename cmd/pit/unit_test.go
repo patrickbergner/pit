@@ -213,3 +213,16 @@ func TestCompletions(t *testing.T) {
 		}
 	}
 }
+
+func TestMiddleEllipsis(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"short", "short"},
+		{"0123456789", "0123456789"},
+		{"0123456789abc", "01234…9abc"},
+		{"äääääöööööü", "äääää…öööü"},
+	} {
+		if got := middleEllipsis(c.in, 10); got != c.want {
+			t.Errorf("middleEllipsis(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

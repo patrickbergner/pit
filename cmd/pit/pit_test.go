@@ -32,11 +32,12 @@ func TestSyncClonesAndIgnores(t *testing.T) {
 	root := s.root(true, ext{"a", s.remote("a", false), "a"}, ext{"b", s.remote("b", false), "nested/b"}, ext{"e", empty, "e"})
 	s.write(root, ".gitignore", "*.log\n")
 
-	// the root directory, then a table with a row per external; a path column, as b's path isn't its name
+	// the root directory, then a table with a row per external; a path column, as b's path isn't its name; long URLs are shortened in
+	// the middle
 	out := s.pit(root, "list")
-	contains(t, out, "(pit root) "+root+"\n╭", "│ Name │ Path     │ Branch │ State      │ URL ",
-		"│ a    │ a        │ main   │ not cloned │ "+fileURL(s.path("remotes/a.git")), "│ b    │ nested/b │ main   │ not cloned │ ",
-		"╯\n3 externals, 3 not cloned (pit sync)\n")
+	contains(t, out, "(pit root) "+root+"\n╭", "│ Name │ Path     │ Reference │ HEAD │ State      │ URL ",
+		"│ a    │ a        │ main      │      │ not cloned │ "+middleEllipsis(fileURL(s.path("remotes/a.git")), 60),
+		"│ b    │ nested/b │ main      │      │ not cloned │ ", "╯\n3 externals, 3 not cloned (pit sync)\n")
 	lacks(t, out, "Groups")
 	// the root directory, then the directories down to the externals and their siblings (not gone into; .git left out), sorted, with what
 	// follows the externals aligned
@@ -414,6 +415,11 @@ func TestPushPullFetch(t *testing.T) {
 	if got := s.git(s.path("forge/a"), "rev-parse", "--abbrev-ref", "@{upstream}"); got != "origin/topic" {
 		t.Errorf("upstream = %s", got)
 	}
+	// pull leaves out an external that isn't on its reference branch, upstream or not, saying so in its block, unless told what to pull
+	out = s.pit(root, "pull")
+	contains(t, out, block("a", "pit: warning: skipped, on topic, not on its reference branch main\n\n")+
+		block("b (nested/b)", "Already up to date."))
+	contains(t, s.pit(root, "pull", "-r", "a", "origin", "topic"), block("a", ""), "topic      -> FETCH_HEAD\nAlready up to date.")
 
 	s.pit(root, "fetch")
 }
@@ -510,10 +516,21 @@ func TestGroups(t *testing.T) {
 	lacks(t, out, "─── b", "─── c")
 	// a groups column, padded like the others; no path column, as each path is the external's name
 	out = s.pit(root, "list")
-	contains(t, out, "│ Name │ Branch │ Groups   │ State      │ URL ", "│ a    │ main   │ libs, go │ cloned     │ file://",
-		"│ b    │ main   │ libs     │ not cloned │ file://", "│ c    │ main   │          │ not cloned │ file://",
+	contains(t, out, "│ Name │ Reference │ HEAD │ Groups   │ State      │ URL ",
+		"│ a    │ main      │ main │ libs, go │ cloned     │ file://",
+		"│ b    │ main      │      │ libs     │ not cloned │ file://", "│ c    │ main      │      │          │ not cloned │ file://",
 		"3 externals, 2 not cloned (pit sync); groups: libs, go\n")
 	lacks(t, out, "Path")
+	// HEAD: another branch, or the tag or commit a detached HEAD is at
+	a := s.path("forge/a")
+	s.git(a, "switch", "-q", "-c", "topic")
+	contains(t, s.pit(root, "list"), "│ a    │ main      │ topic │ libs, go │")
+	s.git(a, "tag", "v1")
+	s.git(a, "switch", "-q", "--detach")
+	contains(t, s.pit(root, "list"), "│ a    │ main      │ v1 (detached) │")
+	s.git(a, "tag", "-d", "v1")
+	contains(t, s.pit(root, "list"), "│ a    │ main      │ "+s.git(a, "rev-parse", "--short", "HEAD")+" (detached) │")
+	s.git(a, "switch", "-q", "main")
 	out = s.pit(root, "list", "-g", "libs")
 	contains(t, out, "│ a ", "│ b ", "2 externals")
 	lacks(t, out, "│ c ", "(pit root)")
@@ -1336,4 +1353,155 @@ func TestChanges(t *testing.T) {
 	contains(t, s.pitFails(root, "changes"), "changes: give a commit")
 	contains(t, s.pitFails(root, "changes", "nonexistent"), "nonexistent is no commit in any of the repos")
 	contains(t, s.pitFails(a, "changes", "HEAD", "nonexistent"), "changes: nonexistent is no commit in a")
+}
+
+// pushFrom commits a file to the remote of the external name from another clone, as someone else would.
+func (s *sandbox) pushFrom(name, file, content, msg string) {
+	s.t.Helper()
+	other := s.path("other/" + name)
+	if !s.exists(other, ".git") {
+		s.git(s.dir, "clone", "-q", fileURL(s.path("remotes/"+name+".git")), other)
+	}
+	s.write(other, file, content)
+	s.commitAll(other, msg)
+	s.git(other, "push", "-q")
+}
+
+func TestRefreset(t *testing.T) {
+	s := newSandbox(t)
+	root := s.root(true, ext{"a", s.remote("a", false), "a"}, ext{"b", s.remote("b", false), "a/sub/b"},
+		ext{"c", s.remote("c", false), "c"})
+	s.pit(root, "sync")
+	a, b, c := s.path("forge/a"), s.path("forge/a/sub/b"), s.path("forge/c")
+	for _, n := range []string{"a", "b", "c"} {
+		s.pushFrom(n, "README.md", "remote "+n+"\n", "Remote "+n)
+	}
+	// a: an unpushed commit, a change, an untracked and an ignored file, a repo that is no external; b, inside a: a rebase stopped by a
+	// conflict; c: a merge stopped by a conflict
+	s.write(a, "local.txt", "l\n")
+	s.commitAll(a, "Local a")
+	s.write(a, "local.txt", "changed\n")
+	s.write(a, "x.txt", "x\n")
+	s.write(a, "build.log", "log\n")
+	s.write(a, ".git/info/exclude", s.read(a, ".git/info/exclude")+"*.log\n")
+	s.git(a, "init", "-q", "stray")
+	s.write(b, "README.md", "local b\n")
+	s.commitAll(b, "Local b")
+	s.git(b, "fetch", "-q")
+	if _, err := s.exec(b, "", nil, "git", "rebase", "origin/main"); err == nil {
+		t.Fatal("rebase in b didn't stop")
+	}
+	s.git(c, "switch", "-q", "-c", "other")
+	s.write(c, "README.md", "other\n")
+	s.commitAll(c, "Other")
+	s.git(c, "switch", "-q", "main")
+	s.write(c, "README.md", "mine\n")
+	s.commitAll(c, "Mine")
+	if _, err := s.exec(c, "", nil, "git", "merge", "other"); err == nil {
+		t.Fatal("merge in c didn't stop")
+	}
+
+	// the plan, and nothing more with -n
+	out := s.pit(root, "refreset", "-n")
+	contains(t, out, block("a", "main  ↑1 ↓1\n"+
+		"  resets to origin/main (1 new commit)\n"+
+		"  discards the changes to 1 tracked file\n"+
+		"  deletes 2 untracked or ignored paths\n"+
+		"  deletes the git repo stray, which is no external\n"+
+		"  drops 1 commit of main that origin/main doesn't have:\n"+
+		"    "+s.git(a, "rev-parse", "--short", "HEAD")+" Local a\n\n"),
+		block("b (a/sub/b)", s.git(b, "rev-parse", "--short", "HEAD")+" (detached)\n  switches to main at origin/main\n"+
+			"  stops rebasing\n  discards the changes to 1 tracked file\n  drops 1 commit of main that origin/main doesn't have:\n"),
+		block("c", "main  ↑1 ↓1\n  resets to origin/main (1 new commit)\n  stops merging\n  discards the changes to 1 tracked file\n"+
+			"  drops 1 commit of main"))
+	lacks(t, out, "Reset 3")
+	if !s.exists(a, "x.txt") {
+		t.Fatal("refreset -n deleted x.txt")
+	}
+	// asks; no is no, as is no answer
+	out, err := s.pitInput(root, "n\n", nil, "refreset")
+	if err != nil {
+		t.Fatalf("refreset: %v\n%s", err, out)
+	}
+	contains(t, out, "Reset 3 externals as shown? [y,N]", "pit: nothing was reset")
+	contains(t, s.pitFails(root, "refreset"), "no answer on stdin, nothing was reset")
+	if !s.exists(a, "x.txt") {
+		t.Fatal("refreset without a yes deleted x.txt")
+	}
+
+	out, err = s.pitInput(root, "y\n", nil, "refreset")
+	if err != nil {
+		t.Fatalf("refreset: %v\n%s", err, out)
+	}
+	for _, r := range []struct{ name, title, dir string }{{"a", "a", a}, {"b", "b (a/sub/b)", b}, {"c", "c", c}} {
+		contains(t, out, block(r.title, "main = origin/main: "+s.git(r.dir, "rev-parse", "--short", "HEAD")+" Remote "+r.name+"\n"))
+		if got := s.git(r.dir, "status", "--porcelain=v1", "--branch", "--untracked-files=all"); got != "## main...origin/main" {
+			t.Errorf("%s after refreset: %q", r.name, got)
+		}
+		for _, f := range []string{"MERGE_HEAD", "rebase-merge", "rebase-apply"} {
+			if s.exists(r.dir, ".git/"+f) {
+				t.Errorf("%s still has .git/%s", r.name, f)
+			}
+		}
+	}
+	// ignored files and the stray repo are gone; the external inside a stays, as does pit's block in a's exclude file
+	if s.exists(a, "build.log") || s.exists(a, "stray") || !s.exists(b, "README.md") {
+		t.Error("refreset cleaned a wrongly")
+	}
+	contains(t, s.git(a, "status", "--porcelain", "--ignored"), "!! sub/")
+	contains(t, s.read(a, ".git/info/exclude"), "/sub/b/")
+	contains(t, s.pit(root, "refreset"), "all 3 externals already like a fresh checkout")
+
+	// another branch, which stays; a clone that is only behind; a detached HEAD with a commit on no branch
+	s.git(a, "switch", "-q", "-c", "topic")
+	s.pushFrom("b", "README.md", "newer b\n", "Newer b")
+	s.git(c, "switch", "-q", "--detach")
+	s.write(c, "f.txt", "f\n")
+	s.commitAll(c, "Floating")
+	floating := s.git(c, "rev-parse", "--short", "HEAD")
+	out = s.pit(root, "refreset", "-y")
+	contains(t, out, block("a", "topic\n  switches to main at origin/main; topic stays as it is\n  nothing is lost\n\n"),
+		block("b (a/sub/b)", "main  ↓1\n  fast-forwards to origin/main (1 new commit)\n  nothing is lost\n\n"),
+		block("c", floating+" (detached)\n  switches to main at origin/main\n  leaves 1 commit of the detached HEAD on no branch\n\n"),
+		block("a", "main = origin/main"), block("b (a/sub/b)", "main = origin/main: "), " Newer b\n", block("c", "main = origin/main"))
+	if s.git(a, "symbolic-ref", "--short", "HEAD") != "main" || !s.exists(a, ".git/refs/heads/topic") || s.exists(c, "f.txt") {
+		t.Error("refreset didn't get a and c back to main")
+	}
+
+	// problems stop it before anything is reset: origin isn't the configured repo, the root repo is named
+	s.write(a, "x.txt", "x\n")
+	s.git(a, "remote", "set-url", "origin", s.remote("elsewhere", false))
+	contains(t, s.pitFails(root, "refreset", "-y"), "a: origin is file://", "git remote set-url origin file://", "nothing was reset")
+	if !s.exists(a, "x.txt") {
+		t.Error("refreset went ahead despite a's origin")
+	}
+	contains(t, s.pitFails(root, "refreset", "-r", "."), "the root repo has no reference branch")
+}
+
+func TestRefresetSelection(t *testing.T) {
+	s := newSandbox(t)
+	root := s.root(true)
+	s.write(root, "pit-externals.json", `{"externals": {
+		"a": {"url": "`+s.remote("a", false)+`", "path": "a", "groups": ["libs"]},
+		"b": {"url": "`+s.remote("b", false)+`", "path": "b", "groups": ["libs"]},
+		"c": {"url": "`+s.remote("c", false)+`", "path": "c"}
+	}}`)
+	s.pit(root, "sync")
+	for _, n := range []string{"a", "b", "c"} {
+		s.write(s.path("forge/"+n), "x.txt", "x\n")
+	}
+	// -r: only the named external
+	out := s.pit(root, "refreset", "-y", "-r", "a")
+	contains(t, out, block("a", "main\n  deletes 1 untracked or ignored path\n\n"))
+	lacks(t, out, "─── b", "─── c")
+	if s.exists(root, "a/x.txt") || !s.exists(root, "b/x.txt") || !s.exists(root, "c/x.txt") {
+		t.Error("refreset -r a reset more or less than a")
+	}
+	// -g: the group's members, here those not reset yet
+	out = s.pit(root, "refreset", "-y", "-g", "libs")
+	contains(t, out, block("b", "main\n  deletes 1 untracked or ignored path\n\n"), "1 more external already like a fresh checkout")
+	lacks(t, out, "─── a", "─── c")
+	if s.exists(root, "b/x.txt") || !s.exists(root, "c/x.txt") {
+		t.Error("refreset -g libs reset more or less than b")
+	}
 }

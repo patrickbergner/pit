@@ -22,10 +22,29 @@ func header(r *workspace.Repo) { ui.Header(r.Label(), r.Path) }
 // summed up at the end. With blocks, each repo's output comes in a block of its own; without, as for commands that are usually silent, pit
 // names the repos that failed.
 func sequence(cmd string, targets []workspace.Target, blocks bool, argsFor func(workspace.Target) []string) error {
+	return sequenceSkipping(cmd, targets, blocks, nil, argsFor)
+}
+
+// sequenceSkipping is sequence for targets of which some are skipped in turn, with a warning in their block saying why, so that the
+// warning shows where the repo's output would be. skip gives the reason, or "" to run git there.
+func sequenceSkipping(cmd string, targets []workspace.Target, blocks bool, skip func(workspace.Target) string,
+	argsFor func(workspace.Target) []string) error {
 	var failed []string
 	for _, t := range targets {
 		if err := stopped(); err != nil {
 			return err
+		}
+		if skip != nil {
+			if why := skip(t); why != "" {
+				if blocks {
+					header(t.Repo)
+					ui.Warn("%s", why)
+					ui.End()
+				} else {
+					ui.Warn("%s: %s", t.Repo.Label(), why)
+				}
+				continue
+			}
 		}
 		if blocks {
 			header(t.Repo)

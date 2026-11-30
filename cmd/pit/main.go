@@ -58,7 +58,8 @@ Setup:
                             keep them out of the repos holding them (the
                             root's .gitignore, an external's
                             .git/info/exclude)
-  list                      Show the externals and whether they are cloned
+  list                      Show the externals: reference branch, HEAD,
+                            whether they are cloned
   tree                      Show the externals in the directory tree
 
 Changes:
@@ -110,12 +111,20 @@ History of the repo you are in (or the ones -r and -g select):
 Remotes:
   fetch [<git fetch options>]
                             Fetch all repos
-  pull [<git pull options>] Pull every repo that has an upstream
+  pull [<git pull options>] Pull every repo that has an upstream; externals
+                            off their reference branch are skipped
   push [-n] [-i | -y] [<git push options>]
                             Show what each repo would push, ask, then push;
                             new tags on the pushed branch go along
                             -n: only show; -i: ask; -y: don't ask
                             (default: confirmPush, confirmPushGroups)
+  refreset [-n | -y]        Make the externals' clones fresh checkouts of
+                            their reference branch as origin has it: ends
+                            merges and rebases, discards changes, drops
+                            commits origin lacks, deletes untracked and
+                            ignored files (externals inside stay); shows
+                            what is lost and asks (-n: only show; -y:
+                            don't ask)
 
 Tags:
   tag                       Latest tag and commits since, per repo
@@ -183,29 +192,30 @@ type command struct {
 }
 
 var commands = map[string]command{
-	"sync":    {run: cmdSync, locks: true},
-	"list":    {run: cmdList},
-	"tree":    {run: cmdTree},
-	"status":  {run: cmdStatus, checks: true, listsMissing: true},
-	"diff":    {run: cmdDiff, checks: true, pages: true},
-	"grep":    {run: cmdGrep, checks: true, pages: true},
-	"add":     {run: cmdAdd, checks: true, locks: true},
-	"restore": {run: cmdRestore, checks: true, locks: true},
-	"rm":      {run: cmdRm, checks: true, locks: true},
-	"mv":      {run: cmdMv, checks: true, locks: true},
-	"commit":  {run: cmdCommit, checks: true, locks: true},
-	"revert":  {run: cmdRevert, checks: true, locks: true},
-	"stash":   {run: cmdStash, checks: true, locks: true},
-	"log":     {run: cmdLog, checks: true, pages: true},
-	"show":    {run: cmdShow, checks: true, pages: true},
-	"graph":   {run: cmdGraph, checks: true, pages: true},
-	"changes": {run: cmdChanges, checks: true, pages: true},
-	"fetch":   {run: cmdFetch, checks: true},
-	"pull":    {run: cmdPull, checks: true, locks: true},
-	"push":    {run: cmdPush, checks: true, locks: true},
-	"tag":     {run: cmdTag, checks: true}, // locks itself when it tags
-	"pushtag": {run: cmdPushTag, checks: true, locks: true},
-	"each":    {run: cmdEach, checks: true, locks: true},
+	"sync":     {run: cmdSync, locks: true},
+	"list":     {run: cmdList},
+	"tree":     {run: cmdTree},
+	"status":   {run: cmdStatus, checks: true, listsMissing: true},
+	"diff":     {run: cmdDiff, checks: true, pages: true},
+	"grep":     {run: cmdGrep, checks: true, pages: true},
+	"add":      {run: cmdAdd, checks: true, locks: true},
+	"restore":  {run: cmdRestore, checks: true, locks: true},
+	"rm":       {run: cmdRm, checks: true, locks: true},
+	"mv":       {run: cmdMv, checks: true, locks: true},
+	"commit":   {run: cmdCommit, checks: true, locks: true},
+	"revert":   {run: cmdRevert, checks: true, locks: true},
+	"stash":    {run: cmdStash, checks: true, locks: true},
+	"log":      {run: cmdLog, checks: true, pages: true},
+	"show":     {run: cmdShow, checks: true, pages: true},
+	"graph":    {run: cmdGraph, checks: true, pages: true},
+	"changes":  {run: cmdChanges, checks: true, pages: true},
+	"fetch":    {run: cmdFetch, checks: true},
+	"pull":     {run: cmdPull, checks: true, locks: true},
+	"refreset": {run: cmdRefreset, checks: true, locks: true},
+	"push":     {run: cmdPush, checks: true, locks: true},
+	"tag":      {run: cmdTag, checks: true}, // locks itself when it tags
+	"pushtag":  {run: cmdPushTag, checks: true, locks: true},
+	"each":     {run: cmdEach, checks: true, locks: true},
 }
 
 // run is pit's entry point, also for the tests, which run the test binary as pit.

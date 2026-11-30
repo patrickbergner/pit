@@ -63,11 +63,15 @@ func inTurns[T any](repos []*workspace.Repo, doing string, f func(r *workspace.R
 // fetchAll fetches the repos in parallel, with turns for those that need credentials (see inTurns). Afterwards, each repo that printed
 // something gets a block with it; quiet shows only failures.
 func fetchAll(repos []*workspace.Repo, opts []string, quiet bool) error {
+	return fetchEach(repos, func(*workspace.Repo) []string { return opts }, quiet)
+}
+
+// fetchEach is fetchAll with arguments for git fetch per repo.
+func fetchEach(repos []*workspace.Repo, optsFor func(*workspace.Repo) []string, quiet bool) error {
 	type result struct {
 		out []byte
 		err error
 	}
-	args := append([]string{"fetch"}, opts...)
 	fetch := func(r *workspace.Repo, asking bool) result {
 		if !r.HasRemotes() {
 			return result{}
@@ -76,7 +80,7 @@ func fetchAll(repos []*workspace.Repo, opts []string, quiet bool) error {
 		if asking {
 			run = git.Asking
 		}
-		out, err := run(r.Dir, args...)
+		out, err := run(r.Dir, append([]string{"fetch"}, optsFor(r)...)...)
 		return result{out, err}
 	}
 	needsCredentials := func(res result) bool { return res.err != nil && git.NeedsCredentials(string(res.out)) }
@@ -129,6 +133,7 @@ func cmdPull(w *workspace.Workspace, args []string) error {
 	}
 	explicit := slices.ContainsFunc(p.opts, func(o string) bool { return !strings.HasPrefix(o, "-") })
 	var targets []workspace.Target
+	offBranch := map[*workspace.Repo]string{}
 	for _, s := range readStatuses(targetsOf(repos)) {
 		switch {
 		case s.err != nil:
@@ -137,6 +142,9 @@ func cmdPull(w *workspace.Workspace, args []string) error {
 			targets = append(targets, workspace.Target{Repo: s.repo})
 		case s.Detached:
 			ui.Note("%s: skipped, HEAD is detached", s.repo.Label())
+		case s.repo.Ext != nil && s.Branch != s.repo.Ext.Branch:
+			offBranch[s.repo] = fmt.Sprintf("skipped, on %s, not on its reference branch %s", s.Branch, s.repo.Ext.Branch)
+			targets = append(targets, workspace.Target{Repo: s.repo})
 		case s.Upstream == "" || s.UpstreamGone:
 			if s.repo.HasRemotes() {
 				ui.Note("%s: skipped, %s has no upstream", s.repo.Label(), s.Branch)
@@ -145,7 +153,8 @@ func cmdPull(w *workspace.Workspace, args []string) error {
 			targets = append(targets, workspace.Target{Repo: s.repo})
 		}
 	}
-	return sequence("pull", targets, true, func(workspace.Target) []string {
+	skip := func(t workspace.Target) string { return offBranch[t.Repo] }
+	return sequenceSkipping("pull", targets, true, skip, func(workspace.Target) []string {
 		return append([]string{"pull"}, p.opts...)
 	})
 }
