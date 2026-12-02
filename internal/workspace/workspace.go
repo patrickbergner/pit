@@ -232,8 +232,8 @@ func (w *Workspace) Named(names []string) ([]*Repo, error) {
 	return w.ordered(want), nil
 }
 
-// Match returns the repos given by name or belonging to one of the groups, in workspace order, whether cloned or not. The root repo belongs
-// to no group; name it as "." to include it.
+// Match returns the repos given by name or matched by one of the group expressions (see [Workspace.parseGroups]), in workspace order,
+// whether cloned or not. Group expressions only match externals: the root repo belongs to no group; name it as "." to include it.
 func (w *Workspace) Match(names, groups []string) ([]*Repo, error) {
 	set := map[*Repo]bool{}
 	for _, n := range names {
@@ -243,21 +243,56 @@ func (w *Workspace) Match(names, groups []string) ([]*Repo, error) {
 		}
 		set[r] = true
 	}
-	known := w.Config.Groups()
-	for _, g := range groups {
-		if !slices.Contains(known, g) {
-			if len(known) == 0 {
-				return nil, fmt.Errorf("unknown group %q: no external in %s has groups", g, config.FileName)
-			}
-			return nil, fmt.Errorf("unknown group %q (groups: %s)", g, strings.Join(known, ", "))
+	for _, expr := range groups {
+		in, out, err := w.parseGroups(expr)
+		if err != nil {
+			return nil, err
 		}
 		for _, r := range w.Externals {
-			if slices.Contains(r.Ext.Groups, g) {
+			if !set[r] && containsAll(r.Ext.Groups, in) && !containsAny(r.Ext.Groups, out) {
 				set[r] = true
 			}
 		}
 	}
 	return w.ordered(set), nil
+}
+
+// parseGroups parses a group expression, the value of one -g: groups separated by commas, all of which an external must be in, each
+// prefixed with "!" for a group it must not be in. It returns the groups to be in and those not to be in.
+func (w *Workspace) parseGroups(expr string) (in, out []string, err error) {
+	known := w.Config.Groups()
+	for _, term := range strings.Split(expr, ",") {
+		g, not := strings.CutPrefix(strings.TrimSpace(term), "!")
+		g = strings.TrimSpace(g)
+		switch {
+		case g == "":
+			return nil, nil, fmt.Errorf("invalid group expression %q: a group name is missing", expr)
+		case !slices.Contains(known, g) && len(known) == 0:
+			return nil, nil, fmt.Errorf("unknown group %q: no external in %s has groups", g, config.FileName)
+		case !slices.Contains(known, g):
+			return nil, nil, fmt.Errorf("unknown group %q (groups: %s)", g, strings.Join(known, ", "))
+		case not:
+			out = append(out, g)
+		default:
+			in = append(in, g)
+		}
+	}
+	return in, out, nil
+}
+
+// containsAll reports whether s contains every element of sub.
+func containsAll(s, sub []string) bool {
+	for _, v := range sub {
+		if !slices.Contains(s, v) {
+			return false
+		}
+	}
+	return true
+}
+
+// containsAny reports whether s contains some element of sub.
+func containsAny(s, sub []string) bool {
+	return slices.ContainsFunc(sub, func(v string) bool { return slices.Contains(s, v) })
 }
 
 func (w *Workspace) named(n string) (*Repo, error) {

@@ -88,7 +88,7 @@ workspace/                 <- the root; here a git repo itself
 Every command covers **all repos, wherever in the tree you run it**. To narrow that down:
 
 - `-r <repo>` selects a repo by name; `-r .` is the root repo.
-- `-g <group>` selects the externals in a [group](#groups).
+- `-g <group>` selects the externals in a [group](#groups); `-g 'libs,!go'` those in `libs` but not in `go`.
 - Paths select the repos owning them. A directory covers every external below it: `pit add .` at the root stages in all repos,
   `pit status libs` shows only the repos under `libs/`.
 
@@ -552,8 +552,18 @@ pit commit -g libs -r . -m "Bump the Go version"   # the libs and the root repo
 pit each -g go -- tag v1.4.0
 ```
 
-The root repo belongs to no group; add `-r .` to include it. Externals of a group that aren't cloned yet are left out, except by `sync`,
-`list`, `tree` and `status`.
+One `-g` can combine groups: separated by commas, an external must be in all of them, and a group prefixed with `!` is one it must
+not be in. Repeated `-g`s select the externals matching any of them, so `-g 'libs,!go' -g tools` is (`libs` and not `go`) or
+`tools`. Quote the value in bash, where `!` would expand the history:
+
+```sh
+pit status -g 'libs,go'              # in libs and in go
+pit pull -g 'libs,!go' -g tools      # in libs but not in go, and all in tools
+pit fetch -g '!libs'                 # all externals outside libs
+```
+
+The root repo belongs to no group, and `!` doesn't select it either; add `-r .` to include it. Externals of a group that aren't cloned
+yet are left out, except by `sync`, `list`, `tree` and `status`.
 
 ## Keeping the externals out of the root repo
 

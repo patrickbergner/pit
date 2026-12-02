@@ -185,7 +185,7 @@ func TestParentsFirst(t *testing.T) {
 }
 
 func TestCompletions(t *testing.T) {
-	names, groups := []string{"a", "b", "."}, []string{"libs"}
+	names, groups := []string{"a", "b", "."}, []string{"libs", "go"}
 	for _, c := range []struct {
 		cur    string
 		before []string
@@ -195,6 +195,10 @@ func TestCompletions(t *testing.T) {
 		{"--no-c", nil, []string{"--no-color"}},
 		{"", []string{"status", "-r"}, []string{".", "a", "b"}},
 		{"l", []string{"log", "--group"}, []string{"libs"}},
+		{"", []string{"log", "-g"}, []string{"go", "libs"}},
+		{"libs,", []string{"log", "-g"}, []string{"libs,go"}},
+		{"libs,!g", []string{"log", "-g"}, []string{"libs,!go"}},
+		{"!l", []string{"log", "-g"}, []string{"!libs"}},
 		{"--a", []string{"commit"}, []string{"--abort", "--all", "--amend"}},
 		{"", []string{"stash"}, []string{"apply", "drop", "list", "pop", "push"}},
 		{"", []string{"completion"}, []string{"bash", "powershell"}},

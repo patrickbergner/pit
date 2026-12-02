@@ -114,7 +114,14 @@ func completions(cur string, before, names, groups []string) []string {
 	case prev == "-r" || prev == "--repo":
 		candidates = names
 	case prev == "-g" || prev == "--group":
-		candidates = groups
+		// a group expression: complete the group after the last ',' or '!' with the groups not named yet
+		done := cur[:strings.LastIndexAny(cur, ",!")+1]
+		named := strings.FieldsFunc(done, func(r rune) bool { return r == ',' || r == '!' })
+		for _, g := range groups {
+			if !slices.Contains(named, g) {
+				candidates = append(candidates, done+g)
+			}
+		}
 	case strings.HasPrefix(cur, "--color="):
 		candidates = []string{"--color=always", "--color=never", "--color=auto"}
 	case cmd == "" && strings.HasPrefix(cur, "-"):

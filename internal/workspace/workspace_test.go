@@ -92,6 +92,16 @@ func TestMatch(t *testing.T) {
 		{nil, []string{"y", "x"}, "a b"},
 		{[]string{"."}, []string{"y"}, "b ."},
 		{[]string{"c"}, []string{"y"}, "b c"},
+		// a comma means and, "!" not, several -g or
+		{nil, []string{"x,y"}, "b"},
+		{nil, []string{"y,x"}, "b"},
+		{nil, []string{"x,!y"}, "a"},
+		{nil, []string{"!y"}, "a c"},
+		{nil, []string{"!x,!y"}, "c"},
+		{nil, []string{"x,!x"}, ""},
+		{nil, []string{"x,!y", "y"}, "a b"},
+		{nil, []string{" x , ! y "}, "a"},
+		{[]string{"."}, []string{"!x"}, "c ."},
 	} {
 		got, err := w.Match(tc.names, tc.groups)
 		must(t, err)
@@ -99,8 +109,17 @@ func TestMatch(t *testing.T) {
 			t.Errorf("Match(%v, %v) = %v, want %s", tc.names, tc.groups, names(got), tc.want)
 		}
 	}
-	if _, err := w.Match(nil, []string{"nope"}); err == nil || !strings.Contains(err.Error(), "unknown group \"nope\" (groups: x, y)") {
-		t.Errorf("unknown group: %v", err)
+	for expr, want := range map[string]string{
+		"nope":    `unknown group "nope" (groups: x, y)`,
+		"x,!nope": `unknown group "nope" (groups: x, y)`,
+		"!!x":     `unknown group "!x" (groups: x, y)`,
+		"x,,y":    `invalid group expression "x,,y": a group name is missing`,
+		"x,!":     `invalid group expression "x,!": a group name is missing`,
+		"":        `invalid group expression "": a group name is missing`,
+	} {
+		if _, err := w.Match(nil, []string{expr}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Match(%q) = %v, want %q", expr, err, want)
+		}
 	}
 }
 

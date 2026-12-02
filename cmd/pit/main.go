@@ -42,9 +42,11 @@ Runs git in all repos of a pit root: the externals in pit-externals.json
 
 Selecting repos (default: all, wherever you run pit):
   -r <repo>                 A repo by name; "." is the root repo
-  -g <group>                The externals in a group
+  -g <group>                The externals in a group; -g 'a,b' those in
+                            both a and b, -g 'a,!b' those in a but not b
   <path>...                 The repos owning these paths
-  -r and -g can be repeated and combined.
+  -r and -g can be repeated and combined: a repo matching any of them is
+  selected.
 
 Colors (default: on in a terminal, off if NO_COLOR is set):
   --color[=<when>]          always, never or auto; also for git's output

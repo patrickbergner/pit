@@ -564,6 +564,14 @@ func TestGroups(t *testing.T) {
 	lacks(t, out, "─── c")
 
 	contains(t, s.pit(root, "each", "-g", "go", "--", "log", "-1", "--format=%s"), block("a", "Libs\n"))
+	// a comma means and, "!" not, and several -g or: here b, then c
+	out = s.pit(root, "each", "-g", "libs,!go", "--", "log", "-1", "--format=%s")
+	contains(t, out, block("b", "Libs\n"))
+	lacks(t, out, "─── a", "─── c", "(pit root)")
+	out = s.pit(root, "list", "-g", "libs,!go", "-g", "!libs")
+	contains(t, out, "│ b ", "│ c ", "2 externals")
+	lacks(t, out, "│ a ")
+	contains(t, s.pitFails(root, "status", "-g", "libs,"), `invalid group expression "libs,": a group name is missing`)
 	contains(t, s.pitFails(root, "status", "-g", "nope"), `unknown group "nope" (groups: libs, go)`)
 	contains(t, s.pitFails(root, "commit", "--amend", "-g", "libs", "-m", "x"), "doesn't take -r or -g")
 }

@@ -97,9 +97,10 @@ Commands:
 
 Every command covers all repos, wherever you run it; -r <repo>,
 -g <group> or paths narrow it. Groups are assigned per external in the
-config: "groups": ["work", "go"]. Options pit doesn't know are passed on
-to git. In a terminal, diff, grep, log and show page their output with
-git's pager; --no-pager turns that off.
+config: "groups": ["work", "go"]. -g 'work,!go' selects the externals in
+work but not in go; repeated -g add up. Options pit doesn't know are
+passed on to git. In a terminal, diff, grep, log and show page their
+output with git's pager; --no-pager turns that off.
 
 Where git runs in the background (fetch, status --fetch), neither git nor
 ssh can ask for credentials or a key's passphrase, so it fails at once. In
