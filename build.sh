@@ -24,6 +24,9 @@ TARGETS=(
     "darwin  arm64 macos-arm64"
 )
 
+echo "Writing the licenses of Go and the modules..."
+go run ./tools/licenses LICENSES-third-party.txt
+
 for target in "${TARGETS[@]}"; do
     read -r os arch name <<< "$target"
     echo "Building pit-$name..."

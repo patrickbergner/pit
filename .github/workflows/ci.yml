@@ -31,9 +31,18 @@ jobs:
       - name: Build
         run: ./build.sh
 
+      # Packaging is where a rename silently breaks a release, so it runs on
+      # every push rather than being exercised for the first time on a tag.
+      # package.sh asserts its own archive layouts.
+      - name: Package
+        run: bash dist/package.sh
+
       - uses: actions/upload-artifact@v7
         with:
           name: pit-${{ github.sha }}
-          path: pit-*
+          path: |
+            dist/pit-*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
+          compression-level: 0 # the payload is already-compressed archives
           retention-days: 7

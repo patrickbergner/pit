@@ -59,47 +59,18 @@ jobs:
           fi
 
       # One zip per platform holding pit-<version>/ with the binary under its
-      # plain name (pit or pit.exe), the short readme and the license.
-      # zip keeps the Unix executable bit.
-      - name: Package platform archives
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          for binary in pit-*; do
-            platform="${binary#pit-}"
-            platform="${platform%.exe}"
-
-            payload="pit-${VERSION}"
-            rm -rf "staging/${platform}"
-            mkdir -p "staging/${platform}/${payload}"
-
-            if [[ "$binary" == *.exe ]]; then
-              cp "$binary" "staging/${platform}/${payload}/pit.exe"
-            else
-              cp "$binary" "staging/${platform}/${payload}/pit"
-              chmod +x "staging/${platform}/${payload}/pit"
-            fi
-            cp dist-readme.txt "staging/${platform}/${payload}/readme.txt"
-            cp LICENSE "staging/${platform}/${payload}/LICENSE"
-
-            archive="pit-${VERSION}-${platform}.zip"
-            (cd "staging/${platform}" && zip -r -q "../../artifacts/${archive}" "${payload}")
-            echo "packaged artifacts/${archive}"
-          done
-          ls -l artifacts
-
-      - name: Checksums
-        working-directory: artifacts
-        run: sha256sum *.zip >SHA256SUMS.txt && cat SHA256SUMS.txt
+      # plain name, the short readme and the licenses; package.sh checks each
+      # archive's contents and writes dist/SHA256SUMS.txt, which also lets the
+      # AUR packages verify the zips they are built from.
+      - name: Package
+        run: bash dist/package.sh
 
       - uses: actions/upload-artifact@v7
         with:
           name: pit-${{ steps.version.outputs.version }}
           path: |
-            artifacts/*.zip
-            artifacts/SHA256SUMS.txt
+            dist/pit-*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0 # the payload is already-compressed archives
 
@@ -111,11 +82,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          archives=(artifacts/pit-"$VERSION"-*.zip)
+          archives=(dist/pit-"$VERSION"-*.zip)
           if [ "${#archives[@]}" -ne 5 ]; then
-            echo "error: expected 5 archives, found ${#archives[@]}" >&2
+            echo "error: expected 5 archives in dist/, found ${#archives[@]}" >&2
             printf '  %s\n' "${archives[@]}" >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" "${archives[@]}" artifacts/SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" "${archives[@]}" dist/SHA256SUMS.txt \
             --title "pit $VERSION" --generate-notes

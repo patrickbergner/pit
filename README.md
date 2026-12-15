@@ -674,4 +674,5 @@ only git and never touch the network. pit uses the Go standard library only.
 
 ## License
 
-MIT – see [LICENSE](LICENSE).
+MIT – see [LICENSE](LICENSE). The license texts of what is compiled into the binary are in
+[LICENSES-third-party.txt](LICENSES-third-party.txt).

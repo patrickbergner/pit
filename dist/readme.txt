@@ -110,3 +110,6 @@ agent, is asked for once. Ctrl-C stops before the next repo; a second
 Ctrl-C also ends a git that keeps waiting.
 
 Full documentation: https://github.com/patrickbergner/pit
+
+MIT licensed, see LICENSE. The licenses of what is compiled into pit are in
+LICENSES-third-party.txt.
