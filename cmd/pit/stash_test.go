@@ -99,6 +99,14 @@ func TestStashSkipsReposWithNothing(t *testing.T) {
 	}
 	contains(t, s.pit(root, "stash", "list"), "[a]")
 	s.pit(root, "stash", "pop")
+	// a real failure stops it, although git's exit status is the same: here another git has a's index locked
+	s.write(a, ".git/index.lock", "")
+	out = s.pitFails(root, "stash", "-p")
+	contains(t, out, "pit: a: git stash failed", "pit: not stashed: b")
+	if err := os.Remove(filepath.Join(a, ".git", "index.lock")); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, s.pitFails(root, "stash", "-p", "-u"), "stash: -p and -u exclude each other")
 	// nothing staged in a
 	s.git(b, "add", "README.md")
 	out = s.pit(root, "stash", "--staged")

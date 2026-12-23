@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -86,6 +88,9 @@ func stashPush(w *workspace.Workspace, args []string) error {
 	untracked := hasOpt(p.opts, "-u", "--include-untracked")
 	patch := hasOpt(p.opts, "-p", "--patch")
 	staged := hasOpt(p.opts, "-S", "--staged") && !patch // as for git
+	if patch && untracked {
+		return errors.New("stash: -p and -u exclude each other, as in git")
+	}
 	has := tracks
 	if untracked {
 		has = holds
@@ -149,12 +154,11 @@ func stashPush(w *workspace.Workspace, args []string) error {
 		err := git.Pass(t.Repo.Dir, pathspecArgs(slices.Clone(gitArgs), t)...)
 		ui.End()
 		after, _ := git.Output(t.Repo.Dir, "rev-parse", "-q", "--verify", "refs/stash")
-		var exit *exec.ExitError
 		switch {
 		case after != "" && after != before:
 			made.Repos = append(made.Repos, stashRef{t.Repo.Name, t.Repo.Path, after})
 			stashed = append(stashed, t.Repo.Label())
-		case patch && errors.As(err, &exit) && exit.ExitCode() == 1: // no hunk was chosen here, which git calls a failure
+		case patch && choseNothing(t.Repo, err):
 			continue
 		}
 		if err != nil {
@@ -180,6 +184,18 @@ func stashPush(w *workspace.Workspace, args []string) error {
 		return errSilent
 	}
 	return nil
+}
+
+// choseNothing reports whether git stash push -p failed only because no hunk was chosen in r. git has no exit status of its own for that,
+// just the one of any failure: 1, or 128 since git 2.56. What else goes wrong there is mostly an index locked by another git, or left locked
+// by one that crashed.
+func choseNothing(r *workspace.Repo, err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 && exit.ExitCode() != 128 {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(r.GitDir(), "index.lock"))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // takesConfig reports whether a stash of the root repo takes pit's config file away: one that was never committed, as git puts a changed one

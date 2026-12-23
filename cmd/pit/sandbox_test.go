@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -67,7 +68,10 @@ func (s *sandbox) germanGitEnv() []string {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	bin := s.path("german/git" + filepath.Ext(exe))
+	bin := s.path("german/git")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		s.t.Fatal(err)
 	}
