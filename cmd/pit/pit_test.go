@@ -1270,6 +1270,14 @@ func TestPager(t *testing.T) {
 	if out, err := s.pitEnv(root, []string{"PIT_TEST_TERMINAL=1", "GIT_PAGER=head -n 1"}, "diff", "--staged"); err != nil {
 		t.Errorf("pit diff with a pager quit early: %v\n%s", err, out)
 	}
+	// but one that fails is, as nothing was shown then
+	for pager, status := range map[string]string{"no-such-pager": "127", "sh -c 'exit 3'": "3"} {
+		out, err := s.pitEnv(root, []string{"PIT_TEST_TERMINAL=1", "GIT_PAGER=" + pager}, "diff", "--staged")
+		if err == nil {
+			t.Errorf("pit diff with the pager %s succeeded", pager)
+		}
+		contains(t, out, "the pager '"+pager+"' failed (exit status "+status+"); --no-pager prints without it")
+	}
 }
 
 func TestCompletion(t *testing.T) {

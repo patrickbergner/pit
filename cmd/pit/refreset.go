@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,7 +55,7 @@ func cmdRefreset(w *workspace.Workspace, args []string) error {
 
 	// origin first, so that nothing is fetched from, or reset to, another repo than the configured one
 	failed := 0
-	for i, problem := range workspace.Parallel(repos, originMismatch) {
+	for i, problem := range workspace.Parallel(repos, func(r *workspace.Repo) string { return originMismatch(w, r) }) {
 		if problem != "" {
 			ui.Error("%s: %s", repos[i].Label(), problem)
 			failed++
@@ -67,7 +68,7 @@ func cmdRefreset(w *workspace.Workspace, args []string) error {
 	refspec := func(r *workspace.Repo) []string {
 		return []string{"origin", "+refs/heads/" + r.Ext.Branch + ":refs/remotes/origin/" + r.Ext.Branch}
 	}
-	if err := fetchEach(repos, refspec, true); err != nil {
+	if err := fetchEach(w, repos, refspec, true); err != nil {
 		return fmt.Errorf("refreset: %w; nothing was reset", err)
 	}
 
@@ -139,12 +140,12 @@ func cmdRefreset(w *workspace.Workspace, args []string) error {
 }
 
 // originMismatch tells why the external's origin isn't the configured repo, if it isn't.
-func originMismatch(r *workspace.Repo) string {
-	url, err := git.Output(r.Dir, "remote", "get-url", "origin")
+func originMismatch(w *workspace.Workspace, r *workspace.Repo) string {
+	url, configured, err := originOf(w, r)
 	switch {
 	case err != nil:
 		return "no remote 'origin'; git remote add origin " + r.Ext.URL + " adds it"
-	case normalizeURL(url) != normalizeURL(r.Ext.URL):
+	case !configured:
 		return fmt.Sprintf("origin is %s, but %s is configured; git remote set-url origin %s makes it the configured one", url, r.Ext.URL,
 			r.Ext.URL)
 	}
@@ -173,9 +174,14 @@ func planReset(w *workspace.Workspace, r *workspace.Repo) resetPlan {
 		pl.problem = fmt.Sprintf("%s is checked out in the worktree %s; switch that one to another branch first", ref, other)
 		return pl
 	}
+	if taken := takenPlaces(r, w.Inside(r), "refs/remotes/"+remote, remote); len(taken) > 0 {
+		pl.problem = strings.Join(taken, "; ")
+		return pl
+	}
 	for _, n := range w.Inside(r) {
-		if tracked, _ := git.Output(r.Dir, "ls-tree", "-r", "--name-only", "refs/remotes/"+remote, "--", n.PathIn(r)); tracked != "" {
-			pl.problem = fmt.Sprintf("%s has files in %s, where the external %s is", remote, n.PathIn(r), n.Name)
+		if stray := strayAround(r, n, "refs/remotes/"+remote); stray != "" {
+			pl.problem = fmt.Sprintf("%s is a git repo that is no external, and would be deleted together with the external %s in it; "+
+				"make it an external, or move %s elsewhere", stray, n.Name, n.Name)
 			return pl
 		}
 	}
@@ -241,10 +247,25 @@ func planReset(w *workspace.Workspace, r *workspace.Repo) resetPlan {
 	if st.Operation != "" {
 		pl.losses = append(pl.losses, "stops "+st.Operation)
 	}
-	if n := len(st.Entries) - untracked(st); n > 0 {
-		pl.losses = append(pl.losses, "discards the changes to "+ui.Plural(n, "tracked file"))
+	changed := 0
+	for _, e := range st.Entries {
+		switch {
+		case e.Untracked():
+		case e.Sub != "" && e.XY[0] == ' ': // changed inside only, or another commit checked out: git reset doesn't touch it
+			pl.actions = append(pl.actions, "leaves the submodule "+e.Path+" as it is")
+		default:
+			changed++
+		}
 	}
-	paths, repos := cleanPreview(w, r)
+	if changed > 0 {
+		pl.losses = append(pl.losses, "discards the changes to "+ui.Plural(changed, "tracked file"))
+	}
+	paths, repos, err := cleanPreview(w, r)
+	if err != nil {
+		pl.problem = "can't tell what would be deleted: " + err.Error()
+		return pl
+	}
+	repos = append(repos, droppedSubmodules(w, r, remote)...)
 	if paths > 0 {
 		pl.losses = append(pl.losses, "deletes "+ui.Plural(paths, "untracked or ignored path"))
 	}
@@ -266,14 +287,82 @@ func planReset(w *workspace.Workspace, r *workspace.Repo) resetPlan {
 	return pl
 }
 
-func untracked(st *workspace.Status) int {
-	n := 0
-	for _, e := range st.Entries {
-		if e.Untracked() {
-			n++
+// takenPlaces tells what the commit, called name in the messages, has in the places of the externals inside r: files where one is, or a file
+// where a directory on the way to one is. To git, their ignored clones are expendable: checking such a commit out overwrites files in them,
+// or deletes them altogether, with commits that were never pushed.
+func takenPlaces(r *workspace.Repo, inside []*workspace.Repo, commit, name string) []string {
+	type entry struct{ name, kind, object string }
+	lists := map[string][]entry{} // the directories read already, by their tree, as externals often share one
+	list := func(tree string) ([]entry, error) {
+		if l, ok := lists[tree]; ok {
+			return l, nil
+		}
+		out, err := git.Output(r.Dir, "ls-tree", "-z", tree)
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range strings.Split(out, "\x00") { // <mode> <kind> <object>\t<name>
+			info, name, _ := strings.Cut(l, "\t")
+			if f := strings.Fields(info); len(f) == 3 {
+				lists[tree] = append(lists[tree], entry{name, f[1], f[2]})
+			}
+		}
+		return lists[tree], nil
+	}
+	taken := func(n *workspace.Repo) string {
+		path := n.PathIn(r)
+		names := strings.Split(path, "/")
+		trees := []string{commit} // the directories on the way to n; several only if they differ in case
+		for i, dir := range names {
+			at := strings.Join(names[:i+1], "/")
+			var next []string
+			for _, tree := range trees {
+				entries, err := list(tree)
+				if err != nil {
+					return err.Error()
+				}
+				for _, e := range entries {
+					switch {
+					case e.name != dir && !(foldCase && strings.EqualFold(e.name, dir)):
+					case e.kind == "commit": // a submodule, or a clone added by accident: git leaves its directory alone
+					case at == path:
+						return fmt.Sprintf("%s has files in %s, where the external %s is", name, path, n.Name)
+					case e.kind != "tree":
+						return fmt.Sprintf("%s has a file %s, where the external %s has its directory %s", name, at, n.Name, path)
+					default:
+						next = append(next, e.object)
+					}
+				}
+			}
+			trees = next
+		}
+		return ""
+	}
+	var problems []string
+	for _, n := range inside {
+		if t := taken(n); t != "" {
+			problems = append(problems, t)
 		}
 	}
-	return n
+	return problems
+}
+
+// strayAround returns the directory of a git repo between r and the external n inside it that is no external, "" if there is none. git
+// clean deletes such a repo as a whole, unless it is a submodule in the commit.
+func strayAround(r, n *workspace.Repo, commit string) string {
+	path := n.PathIn(r)
+	for i, c := range path {
+		if c != '/' {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(r.Dir, filepath.FromSlash(path[:i]), ".git")); err != nil {
+			continue
+		}
+		if entry, _ := git.Output(r.Dir, "ls-tree", commit, "--", path[:i]); !strings.HasPrefix(entry, submodule+" ") {
+			return path[:i]
+		}
+	}
+	return ""
 }
 
 // cleanExcludes are the options that keep git clean away from the externals inside r: it removes ignored files too, which they are.
@@ -286,41 +375,100 @@ func cleanExcludes(w *workspace.Workspace, r *workspace.Repo) []string {
 	return args
 }
 
-// cleanPreview tells what git clean would delete in r: how many paths, and the git repos among them, which aren't externals.
-func cleanPreview(w *workspace.Workspace, r *workspace.Repo) (paths int, repos []string) {
-	out, err := git.Output(r.Dir, append([]string{"clean", "-ffdx", "-n"}, cleanExcludes(w, r)...)...)
+// cleanPreview tells what git clean would delete in r: how many paths, and the git repos among and inside them, which aren't externals.
+func cleanPreview(w *workspace.Workspace, r *workspace.Repo) (paths int, repos []string, err error) {
+	out, err := git.English(r.Dir, append([]string{"clean", "-ffdx", "-n"}, cleanExcludes(w, r)...)...)
 	if err != nil || out == "" {
-		return 0, nil
+		return 0, nil, err
 	}
 	for _, l := range strings.Split(out, "\n") {
 		p, ok := strings.CutPrefix(l, "Would remove ")
+		if ok && strings.HasPrefix(p, `"`) { // a name with special characters, which git escapes as in C, and so does Go
+			p, err = strconv.Unquote(p)
+			ok = err == nil
+		}
 		if !ok {
+			return 0, nil, fmt.Errorf("git clean -n says %q", l)
+		}
+		if !strings.HasSuffix(p, "/") {
+			paths++
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(r.Dir, filepath.FromSlash(p), ".git")); err == nil && strings.HasSuffix(p, "/") {
-			repos = append(repos, strings.TrimSuffix(p, "/"))
-		} else {
+		dir := filepath.Join(r.Dir, filepath.FromSlash(p))
+		found, err := reposIn(dir)
+		if err != nil {
+			return 0, nil, err
+		}
+		if len(found) == 0 || found[0] != dir {
 			paths++
 		}
+		for _, f := range found {
+			rel, _ := filepath.Rel(r.Dir, f)
+			repos = append(repos, filepath.ToSlash(rel))
+		}
 	}
-	return paths, repos
+	return paths, repos, nil
 }
 
-// otherWorktree returns the linked worktree of r's repo that has branch checked out, if one does, as git would refuse to check it out.
-func otherWorktree(r *workspace.Repo, branch string) string {
-	top, err := git.Output(r.Dir, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return ""
+// reposIn returns the top directories of the git repos at or below dir, clones and linked worktrees, but not of those inside of these.
+func reposIn(dir string) (repos []string, err error) {
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case errors.Is(err, fs.ErrNotExist): // gone since it was listed
+			return nil
+		case err != nil:
+			return err
+		case d.Name() == ".git":
+			repos = append(repos, filepath.Dir(path))
+		case !d.IsDir() || len(repos) == 0 || !strings.HasPrefix(path, repos[len(repos)-1]+string(filepath.Separator)):
+			return nil
+		}
+		if d.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
+	})
+	return repos, err
+}
+
+// submodule is the mode git gives a submodule in its trees and its index.
+const submodule = "160000"
+
+// droppedSubmodules returns the submodules checked out in r that the remote branch doesn't have. Checking the branch out leaves their
+// directories behind as untracked git repos, which git clean then deletes, unless they are externals that r once added by accident.
+func droppedSubmodules(w *workspace.Workspace, r *workspace.Repo, remote string) []string {
+	out, _ := git.Output(r.Dir, "diff-index", "--cached", "--raw", "-z", "refs/remotes/"+remote)
+	var dropped []string
+	recs := strings.Split(out, "\x00") // :<mode there> <mode here> <object there> <object here> <letter>, path, ...
+	for i := 0; i+1 < len(recs); i += 2 {
+		f, path := strings.Fields(recs[i]), recs[i+1]
+		if len(f) != 5 || f[0] == ":"+submodule || f[1] != submodule ||
+			slices.ContainsFunc(w.Inside(r), func(n *workspace.Repo) bool { return n.PathIn(r) == path }) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(r.Dir, filepath.FromSlash(path), ".git")); err == nil {
+			dropped = append(dropped, path)
+		}
 	}
+	return dropped
+}
+
+// otherWorktree returns the other worktree of r's repository that has branch checked out, if one does, as git would refuse to check it out.
+func otherWorktree(r *workspace.Repo, branch string) string {
 	out, err := git.Output(r.Dir, "worktree", "list", "--porcelain")
 	if err != nil {
 		return ""
 	}
+	here, _ := os.Stat(r.Dir)
 	var path string
+	var own, notFirst bool
 	for _, l := range strings.Split(out, "\n") {
 		if p, ok := strings.CutPrefix(l, "worktree "); ok {
-			path = p
-		} else if l == "branch refs/heads/"+branch && path != top {
+			// git lists the main worktree first, and by where its git directory is, which is somewhere else after git clone --separate-git-dir
+			fi, err := os.Stat(p)
+			path, own = p, err == nil && os.SameFile(fi, here) || !notFirst && r.GitDir() == r.CommonDir()
+			notFirst = true
+		} else if l == "branch refs/heads/"+branch && !own {
 			return path
 		}
 	}
@@ -360,6 +508,10 @@ func (pl resetPlan) run(w *workspace.Workspace) error {
 		if err := gitDo(r.Dir, s...); err != nil {
 			return err
 		}
+	}
+	if !git.OK(r.Dir, "rev-parse", "-q", "--verify", "@{upstream}") {
+		// a single-branch clone of another branch, which doesn't fetch this one
+		return gitDo(r.Dir, "remote", "set-branches", "--add", "origin", ref)
 	}
 	return nil
 }

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 
+	"github.com/patrickbergner/pit/internal/git"
 	"github.com/patrickbergner/pit/internal/workspace"
 )
 
@@ -12,6 +16,7 @@ type spec struct {
 	bools       []string // e.g. "a|all"
 	values      []string // e.g. "m|message"
 	passthrough bool     // unknown options are handed to git instead of rejected
+	flags       string   // the letters of git's short options without a value: a bundle, as in -nf, is taken apart so that pit sees each
 	noPaths     bool     // no positional arguments
 	gitArgs     bool     // positional arguments are git's too (remotes, refspecs) and stay in order with the options
 }
@@ -23,6 +28,7 @@ type parsed struct {
 	groups []string            // -g
 	opts   []string            // options for git
 	paths  []string
+	named  []string // those of the paths that came before a "--" (see checkPaths)
 }
 
 func (p *parsed) on(name string) bool { return p.bools[name] }
@@ -79,6 +85,9 @@ func parseArgs(cmd string, args []string, s spec) (*parsed, error) {
 			i = len(args)
 		case strings.HasPrefix(a, "--"):
 			name, val, hasVal := strings.Cut(a[2:], "=")
+			if s.passthrough {
+				name = unabbreviated(name, slices.Concat(s.bools, s.values))
+			}
 			if c, ok := bools[name]; ok && !hasVal {
 				p.bools[c] = true
 			} else if c, ok := values[name]; ok {
@@ -97,33 +106,35 @@ func parseArgs(cmd string, args []string, s spec) (*parsed, error) {
 			}
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			// short options, possibly bundled as in -am "message"
-			if !s.passthrough || knownShort(a[1:], bools, values) {
-				for j := 1; j < len(a); j++ {
-					o := a[j : j+1]
-					if c, ok := bools[o]; ok {
-						p.bools[c] = true
-					} else if c, ok := values[o]; ok {
-						val := a[j+1:]
-						if val == "" {
-							v, err := next("-" + o)
-							if err != nil {
-								return nil, err
-							}
-							val = v
+			for j := 1; j < len(a); j++ {
+				o := a[j : j+1]
+				if c, ok := bools[o]; ok {
+					p.bools[c] = true
+				} else if c, ok := values[o]; ok {
+					val := a[j+1:]
+					if val == "" {
+						v, err := next("-" + o)
+						if err != nil {
+							return nil, err
 						}
-						setValue(c, val)
-						break
-					} else {
-						return nil, fmt.Errorf("%s: unknown option -%s", cmd, o)
+						val = v
 					}
+					setValue(c, val)
+					break
+				} else if strings.Contains(s.flags, o) {
+					p.opts = append(p.opts, "-"+o)
+				} else if s.passthrough { // may have a value, as in -U5
+					p.opts = append(p.opts, "-"+a[j:])
+					break
+				} else {
+					return nil, fmt.Errorf("%s: unknown option -%s", cmd, o)
 				}
-			} else {
-				p.opts = append(p.opts, a)
 			}
 		case s.gitArgs:
 			p.opts = append(p.opts, a)
 		default:
 			p.paths = append(p.paths, a)
+			p.named = append(p.named, a)
 		}
 	}
 	if s.noPaths && len(p.paths) > 0 {
@@ -132,12 +143,34 @@ func parseArgs(cmd string, args []string, s spec) (*parsed, error) {
 	return p, nil
 }
 
-// knownShort reports whether a bundle of short options starts with one pit knows; for passthrough commands anything else goes to git.
-func knownShort(bundle string, bools, values map[string]string) bool {
-	o := bundle[:1]
-	_, b := bools[o]
-	_, v := values[o]
-	return (b && len(bundle) == 1) || v
+// unabbreviated returns the long option in defs that name stands for: itself, or the only one that starts with it, as git allows long
+// options to be abbreviated; name if there is none.
+func unabbreviated(name string, defs []string) string {
+	full := name
+	for _, d := range defs {
+		long := d[strings.LastIndex(d, "|")+1:]
+		if long == name {
+			return name
+		}
+		if len(long) > 1 && name != "" && strings.HasPrefix(long, name) {
+			if full != name {
+				return name // ambiguous
+			}
+			full = long
+		}
+	}
+	return full
+}
+
+// hasOpt reports whether one of the options is among opts: also one with a value ("--stat=80"), or a long one that is abbreviated as git
+// allows ("--tag" for "--tags").
+func hasOpt(opts []string, options ...string) bool {
+	return slices.ContainsFunc(opts, func(o string) bool {
+		name, _, _ := strings.Cut(o, "=")
+		return slices.ContainsFunc(options, func(option string) bool {
+			return name == option || len(name) > 2 && strings.HasPrefix(name, "--") && strings.HasPrefix(option, name)
+		})
+	})
 }
 
 // narrowed reports whether -r or -g select repos.
@@ -168,40 +201,93 @@ func (p *parsed) selected(w *workspace.Workspace) ([]*workspace.Repo, error) {
 // targets returns the selected repos, narrowed to the ones owning the paths if any are given.
 func (p *parsed) targets(w *workspace.Workspace) ([]workspace.Target, error) {
 	repos, err := p.selected(w)
-	if err != nil {
-		return nil, err
-	}
-	if len(p.paths) == 0 {
-		targets := make([]workspace.Target, len(repos))
-		for i, r := range repos {
-			targets[i] = workspace.Target{Repo: r}
-		}
-		return targets, nil
+	if err != nil || len(p.paths) == 0 {
+		return targetsOf(repos), err
 	}
 	routed, err := w.Route(p.paths)
-	if err != nil {
-		return nil, err
+	if err != nil || !p.narrowed() {
+		return routed, err
 	}
-	if !p.narrowed() {
-		return routed, nil
+	return onlyIn(routed, repos)
+}
+
+// onlyIn keeps the targets in repos. Paths that none of the repos owns are an error.
+func onlyIn(targets []workspace.Target, repos []*workspace.Repo) ([]workspace.Target, error) {
+	if len(repos) == 0 {
+		return nil, errors.New("none of the selected repos is cloned")
 	}
-	keep := map[*workspace.Repo]bool{}
-	for _, r := range repos {
-		keep[r] = true
-	}
-	var targets []workspace.Target
-	for _, t := range routed {
-		if keep[t.Repo] {
-			targets = append(targets, t)
+	var in []workspace.Target
+	for _, t := range targets {
+		if slices.Contains(repos, t.Repo) {
+			in = append(in, t)
 		}
 	}
-	return targets, nil
+	if len(in) == 0 {
+		return nil, fmt.Errorf("the paths lie outside %s", strings.Join(labels(targetsOf(repos)), ", "))
+	}
+	return in, nil
+}
+
+func targetsOf(repos []*workspace.Repo) []workspace.Target {
+	t := make([]workspace.Target, len(repos))
+	for i, r := range repos {
+		t[i] = workspace.Target{Repo: r}
+	}
+	return t
+}
+
+func labels(targets []workspace.Target) []string {
+	l := make([]string, len(targets))
+	for i, t := range targets {
+		l[i] = t.Repo.Label()
+	}
+	return l
+}
+
+// checkPaths makes sure that the paths given before a "--" are there, on disk or for git: anything else, such as a mistyped name or a
+// revision, would quietly match nothing. git insists on that as well. hint is added to the message.
+func (p *parsed) checkPaths(w *workspace.Workspace, cmd, hint string) error {
+	for _, arg := range p.named {
+		path, excludes, err := workspace.Exclusion(arg)
+		if err != nil {
+			return err
+		}
+		if excludes || w.IsPattern(path) {
+			continue
+		}
+		if _, err := os.Lstat(w.Abs(path)); err == nil {
+			continue
+		}
+		l, err := w.Locate(path)
+		if err != nil {
+			return err
+		}
+		if l.Owner == nil || unknownTo(l.Owner, l.Spec) != nil {
+			return fmt.Errorf("%s: %s: no such file or directory%s", cmd, arg, hint)
+		}
+	}
+	return nil
+}
+
+// noRevisions is checkPaths' hint for the commands whose git counterparts take revisions, too.
+func noRevisions(cmd string) string {
+	return "; for a revision, use pit each -- " + cmd + "; a path that is gone goes after \"--\""
+}
+
+// unknownTo returns git's error if one of the pathspecs matches no file that the repo knows, in the index or in HEAD.
+func unknownTo(r *workspace.Repo, pathspecs ...string) error {
+	args := []string{"ls-files", "--error-unmatch"}
+	if git.OK(r.Dir, "rev-parse", "-q", "--verify", "HEAD") {
+		args = append(args, "--with-tree=HEAD")
+	}
+	_, err := git.English(r.Dir, append(append(args, "--"), pathspecs...)...)
+	return err
 }
 
 // pathspecArgs appends "--" and the pathspecs, if any.
 func pathspecArgs(args []string, t workspace.Target) []string {
-	if len(t.Pathspecs) == 0 {
-		return args
+	if specs := t.Args(); len(specs) > 0 {
+		return append(append(args, "--"), specs...)
 	}
-	return append(append(args, "--"), t.Pathspecs...)
+	return args
 }

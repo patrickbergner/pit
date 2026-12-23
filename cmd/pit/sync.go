@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -61,7 +62,7 @@ func cmdSync(w *workspace.Workspace, args []string) error {
 				ui.Error("%s", err)
 				failed = append(failed, r.Label())
 			}
-		} else if problem := originProblem(r); problem != "" {
+		} else if problem := originProblem(w, r); problem != "" {
 			header(r)
 			open = true
 			ui.Warn("%s", problem)
@@ -129,15 +130,28 @@ func parentsFirst(exts []*workspace.Repo) []*workspace.Repo {
 }
 
 // originProblem tells what is wrong with the origin of a cloned external, if anything.
-func originProblem(r *workspace.Repo) string {
-	url, err := git.Output(r.Dir, "remote", "get-url", "origin")
+func originProblem(w *workspace.Workspace, r *workspace.Repo) string {
+	url, configured, err := originOf(w, r)
 	switch {
 	case err != nil:
 		return "no remote 'origin'; expected " + r.Ext.URL
-	case normalizeURL(url) != normalizeURL(r.Ext.URL):
+	case !configured:
 		return fmt.Sprintf("origin is %s, but %s is configured; pit leaves it as it is", url, r.Ext.URL)
 	}
 	return ""
+}
+
+// originOf returns the URL of the external's origin, and whether that is the configured repo.
+func originOf(w *workspace.Workspace, r *workspace.Repo) (url string, configured bool, err error) {
+	if url, err = git.Output(r.Dir, "remote", "get-url", "origin"); err != nil {
+		return "", false, err
+	}
+	if sameURL(w.Root, url, r.Ext.URL) {
+		return url, true, nil
+	}
+	// git shows the URL that its url.<base>.insteadOf settings make of origin's; the configured one may be the short form.
+	full, err := git.Output(r.Dir, "ls-remote", "--get-url", "--", r.Ext.URL)
+	return url, err == nil && sameURL(w.Root, url, full), nil
 }
 
 // clone clones an external that isn't cloned yet, unless something else is in its way: the external it lies inside isn't cloned, the repo
@@ -174,7 +188,7 @@ func clone(w *workspace.Workspace, r *workspace.Repo) error {
 		return fmt.Errorf("git ls-remote %s failed", r.Ext.URL)
 	}
 	if refs == "" { // empty repo: clone it and start the configured branch
-		if err := git.Pass(w.Root, "clone", "--", r.Ext.URL, r.Path); err != nil {
+		if err := git.Pass(w.Root, "clone", "--origin", "origin", "--", r.Ext.URL, r.Path); err != nil {
 			return err
 		}
 		return gitDo(r.Dir, "symbolic-ref", "HEAD", "refs/heads/"+r.Ext.Branch)
@@ -182,7 +196,7 @@ func clone(w *workspace.Workspace, r *workspace.Repo) error {
 	if !slices.ContainsFunc(strings.Split(refs, "\n"), func(l string) bool { return strings.HasSuffix(l, "\trefs/heads/"+r.Ext.Branch) }) {
 		return fmt.Errorf("%s has no branch %q", r.Ext.URL, r.Ext.Branch)
 	}
-	return git.Pass(w.Root, "clone", "--branch", r.Ext.Branch, "--", r.Ext.URL, r.Path)
+	return git.Pass(w.Root, "clone", "--origin", "origin", "--branch", r.Ext.Branch, "--", r.Ext.URL, r.Path)
 }
 
 // gitDo runs a git command whose output doesn't matter.
@@ -219,9 +233,9 @@ func syncIgnore(w *workspace.Workspace, b workspace.IgnoreBlock) (notes []string
 	}
 	old, _ := workspace.ParseIgnoreBlock(content)
 	for _, e := range old {
-		path := b.Repo.RootRelative() + strings.Trim(e, "/")
-		if !slices.Contains(b.Entries, e) && !slices.ContainsFunc(w.Externals, func(r *workspace.Repo) bool { return strings.EqualFold(r.Path, path) }) {
-			notes = append(notes, path+" is no longer an external and no longer ignored; its directory was left as it is")
+		dir := b.Repo.RootRelative() + strings.Trim(e, "/")
+		if !slices.Contains(b.Entries, e) && !slices.ContainsFunc(w.Externals, func(r *workspace.Repo) bool { return strings.EqualFold(r.Path, dir) }) {
+			notes = append(notes, dir+" is no longer an external and no longer ignored; its directory was left as it is")
 		}
 	}
 	updated := workspace.UpdateIgnoreBlock(content, b.Entries)
@@ -240,27 +254,44 @@ func syncIgnore(w *workspace.Workspace, b workspace.IgnoreBlock) (notes []string
 	case len(b.Entries) == 0:
 		return append(notes, "removed pit's block from "+b.Name()), nil
 	}
-	var inside []string
-	for _, r := range w.Inside(b.Repo) {
-		inside = append(inside, r.PathIn(b.Repo))
-	}
-	return append(notes, fmt.Sprintf("updated %s, which keeps %s out of this repo", b.Name(), strings.Join(inside, ", "))), nil
+	return append(notes, fmt.Sprintf("updated %s, which keeps %s out of this repo", b.Name(), strings.Join(b.Paths, ", "))), nil
 }
 
-// normalizeURL makes the spellings of one repo URL comparable: scheme, user, scp-like syntax, trailing slash and .git, case.
+// sameURL reports whether two repo URLs lead to the same repo. A relative path starts at root, where pit clones.
+func sameURL(root, a, b string) bool {
+	absolute := func(u string) string {
+		host, _, colon := strings.Cut(u, ":")
+		local := !colon || strings.ContainsAny(host, `/\`) || len(host) == 1 // no scheme, no host as in git@host:path, but maybe a drive
+		if !local || filepath.IsAbs(u) || strings.HasPrefix(u, "/") {
+			return u
+		}
+		return filepath.Join(root, u)
+	}
+	return normalizeURL(absolute(a)) == normalizeURL(absolute(b))
+}
+
+// defaultPorts are the ports that a URL needn't give, by scheme.
+var defaultPorts = map[string]string{"ssh": ":22", "http": ":80", "https": ":443", "git": ":9418"}
+
+// normalizeURL makes the spellings of one repo URL comparable: scheme and its default port, user, scp-like syntax, a local path or a file
+// URL, trailing slash and .git, case.
 func normalizeURL(u string) string {
-	u = strings.TrimSpace(u)
-	if i := strings.Index(u, "://"); i >= 0 {
-		u = u[i+3:]
-	} else if host, path, ok := strings.Cut(u, ":"); ok && !strings.Contains(host, "/") && len(host) > 1 {
-		u = host + "/" + path // git@host:path
+	u = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(u), `\`, "/"))
+	scheme, rest, ok := strings.Cut(u, "://")
+	if !ok {
+		scheme, rest = "file", u
+		if host, dir, ok := strings.Cut(u, ":"); ok && !strings.Contains(host, "/") && len(host) > 1 { // git@host:path
+			scheme, rest = "ssh", host+"/"+dir
+		}
 	}
-	if at := strings.Index(u, "@"); at >= 0 && at < strings.Index(u+"/", "/") {
-		u = u[at+1:]
+	if scheme == "file" {
+		rest = path.Clean(rest) // git keeps the ".." of a relative path it was given
+	} else {
+		host, dir, _ := strings.Cut(rest, "/")
+		host = strings.TrimSuffix(host[strings.LastIndex(host, "@")+1:], defaultPorts[scheme])
+		rest = host + "/" + strings.TrimLeft(dir, "/")
 	}
-	u = strings.ReplaceAll(u, `\`, "/")
-	u = strings.TrimSuffix(strings.TrimRight(u, "/"), ".git")
-	return strings.ToLower(strings.TrimRight(u, "/"))
+	return strings.TrimRight(strings.TrimSuffix(strings.Trim(rest, "/"), ".git"), "/")
 }
 
 // selection reads the arguments of list and tree, which take -r and -g but no paths, and returns the selected repos: all by default.

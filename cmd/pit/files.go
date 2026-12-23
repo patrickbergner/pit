@@ -22,41 +22,51 @@ func header(r *workspace.Repo) { ui.Header(r.Label(), r.Path) }
 // summed up at the end. With blocks, each repo's output comes in a block of its own; without, as for commands that are usually silent, pit
 // names the repos that failed.
 func sequence(cmd string, targets []workspace.Target, blocks bool, argsFor func(workspace.Target) []string) error {
-	return sequenceSkipping(cmd, targets, blocks, nil, argsFor)
+	return eachInTurn(cmd, targets, func(t workspace.Target) error {
+		if blocks {
+			header(t.Repo)
+			defer ui.End()
+		}
+		err := git.Pass(t.Repo.Dir, argsFor(t)...)
+		if err != nil && !blocks {
+			ui.Error("%s: git %s failed", t.Repo.Label(), cmd)
+		}
+		return err
+	})
 }
 
-// sequenceSkipping is sequence for targets of which some are skipped in turn, with a warning in their block saying why, so that the
-// warning shows where the repo's output would be. skip gives the reason, or "" to run git there.
-func sequenceSkipping(cmd string, targets []workspace.Target, blocks bool, skip func(workspace.Target) string,
-	argsFor func(workspace.Target) []string) error {
+// sequenceListing is sequence for commands that list files with paths relative to their repo: a repo that lists some gets a block. git
+// can't ask for anything there.
+func sequenceListing(cmd string, targets []workspace.Target, argsFor func(workspace.Target) []string) error {
+	return eachInTurn(cmd, targets, func(t workspace.Target) error {
+		out, err := git.Combined(t.Repo.Dir, argsFor(t)...)
+		if len(out) == 0 && err == nil {
+			return nil
+		}
+		header(t.Repo)
+		printOutput(out, err)
+		ui.End()
+		return err
+	})
+}
+
+// printOutput prints what git printed in a run that was captured or, if that was nothing, its error.
+func printOutput(captured []byte, err error) {
+	if out := strings.TrimRight(string(captured), "\n"); out != "" {
+		fmt.Println(out)
+	} else if err != nil {
+		ui.Error("%s", err)
+	}
+}
+
+// eachInTurn runs f for each target, one after the other. A failure doesn't stop the others; at the end, cmd is said to have failed there.
+func eachInTurn(cmd string, targets []workspace.Target, f func(workspace.Target) error) error {
 	var failed []string
 	for _, t := range targets {
 		if err := stopped(); err != nil {
 			return err
 		}
-		if skip != nil {
-			if why := skip(t); why != "" {
-				if blocks {
-					header(t.Repo)
-					ui.Warn("%s", why)
-					ui.End()
-				} else {
-					ui.Warn("%s: %s", t.Repo.Label(), why)
-				}
-				continue
-			}
-		}
-		if blocks {
-			header(t.Repo)
-		}
-		err := git.Pass(t.Repo.Dir, argsFor(t)...)
-		if blocks {
-			ui.End()
-		}
-		if err != nil {
-			if !blocks {
-				ui.Error("%s: git %s failed", t.Repo.Label(), cmd)
-			}
+		if err := f(t); err != nil {
 			failed = append(failed, t.Repo.Label())
 		}
 	}
@@ -66,62 +76,140 @@ func sequenceSkipping(cmd string, targets []workspace.Target, blocks bool, skip 
 	return nil
 }
 
-// hasOpt reports whether one of the options is among opts.
-func hasOpt(opts []string, options ...string) bool {
-	return slices.ContainsFunc(opts, func(o string) bool { return slices.Contains(options, o) })
-}
-
 // interactive reports whether git add or restore asks hunk by hunk. Then each repo gets a block, so that it is clear which repo git asks
 // about; otherwise these commands are silent.
 func interactive(opts []string) bool { return hasOpt(opts, "-p", "--patch", "-i", "--interactive") }
 
+// owned returns the targets of the command's paths for a git command that insists on each pathspec matching something: without the shared
+// pathspecs (see [workspace.Target]) for which the repo has nothing, going by has. A pattern without a match in any repo is an error, as in
+// git.
+func (p *parsed) owned(w *workspace.Workspace, cmd string, has func(*workspace.Repo, string) bool) ([]workspace.Target, error) {
+	targets, err := p.targets(w)
+	if err != nil {
+		return nil, err
+	}
+	for _, arg := range p.paths {
+		if path, excludes, _ := workspace.Exclusion(arg); excludes || !w.IsPattern(path) || hasOpt(p.opts, "--ignore-unmatch") {
+			continue
+		}
+		alone := *p
+		alone.paths = []string{arg}
+		if ts, err := alone.targets(w); err != nil || len(ownPathspecs(ts, has)) == 0 {
+			return nil, fmt.Errorf("%s: %s matches no files", cmd, arg)
+		}
+	}
+	return ownPathspecs(targets, has), nil
+}
+
+// ownPathspecs takes the shared pathspecs for which their repo has nothing out of the targets, and the targets that have no other.
+func ownPathspecs(targets []workspace.Target, has func(*workspace.Repo, string) bool) []workspace.Target {
+	var own []workspace.Target
+	for _, t := range targets {
+		if len(t.Shared) > 0 {
+			t.Pathspecs = slices.DeleteFunc(slices.Clone(t.Pathspecs), func(spec string) bool {
+				return slices.Contains(t.Shared, spec) && !has(t.Repo, spec)
+			})
+			if len(t.Pathspecs) == 0 {
+				continue
+			}
+		}
+		own = append(own, t)
+	}
+	return own
+}
+
+// tracks reports whether the repo has tracked files in pathspec, or deleted ones still to restore. If that can't be told, it says yes, and
+// git reports what is wrong.
+func tracks(r *workspace.Repo, pathspec string) bool {
+	if tracked, err := git.Output(r.Dir, "ls-files", "--", pathspec); err != nil || tracked != "" {
+		return true
+	}
+	s, err := workspace.ReadStatus(r, []string{pathspec})
+	return err != nil || s.TrackedChanges()
+}
+
+// holds is tracks for commands that take untracked files, too.
+func holds(r *workspace.Repo, pathspec string) bool {
+	others, err := git.Output(r.Dir, "ls-files", "--others", "--exclude-standard", "--", pathspec)
+	return err != nil || others != "" || tracks(r, pathspec)
+}
+
+// onlyExclusions reports whether the paths, if any, just leave files out (see [workspace.Exclusion]).
+func onlyExclusions(paths []string) bool {
+	return !slices.ContainsFunc(paths, func(p string) bool {
+		_, excludes, _ := workspace.Exclusion(p)
+		return !excludes
+	})
+}
+
 func cmdAdd(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("add", args, spec{passthrough: true})
+	p, err := parseArgs("add", args, spec{passthrough: true, flags: "nvfipeuAN"})
 	if err != nil {
 		return err
 	}
 	if len(p.paths) == 0 && !hasOpt(p.opts, "-A", "--all", "-u", "--update") && !interactive(p.opts) {
 		return errors.New("add: nothing specified, nothing added (give paths, or -A for everything)")
 	}
-	targets, err := p.targets(w)
+	has := holds
+	if hasOpt(p.opts, "-f", "--force") { // ignored files, too
+		has = func(r *workspace.Repo, pathspec string) bool {
+			others, err := git.Output(r.Dir, "ls-files", "--others", "--", pathspec)
+			return err != nil || others != "" || tracks(r, pathspec)
+		}
+	}
+	targets, err := p.owned(w, "add", has)
 	if err != nil {
 		return err
 	}
-	// Without its ignore block, a repo would stage the clones of the externals inside it as embedded repos.
-	for _, b := range w.IgnoreBlocks() {
-		if !b.UpToDate() && slices.ContainsFunc(targets, func(t workspace.Target) bool { return t.Repo == b.Repo }) {
-			if b.Repo.IsRoot() {
-				return errors.New("add: .gitignore doesn't list the current externals, so the root repo would pick up their clones; run pit sync first")
-			}
-			return fmt.Errorf("add: %s of %s doesn't list the current externals inside it, so the repo would pick up their clones; run pit sync first",
-				b.Name(), b.Repo.Name)
-		}
+	if err := keptOut(w, "add", targets); err != nil {
+		return err
 	}
-	return sequence("add", targets, interactive(p.opts), func(t workspace.Target) []string {
-		return pathspecArgs(append([]string{"add"}, p.opts...), t)
-	})
+	argsFor := func(t workspace.Target) []string { return pathspecArgs(append([]string{"add"}, p.opts...), t) }
+	if hasOpt(p.opts, "-n", "--dry-run", "-v", "--verbose") && !interactive(p.opts) && !hasOpt(p.opts, "-e", "--edit") {
+		return sequenceListing("add", targets, argsFor)
+	}
+	return sequence("add", targets, interactive(p.opts), argsFor)
+}
+
+// keptOut makes sure that the ignore blocks of the targets' repos are up to date. Without its block, a repo sees the clones of the externals
+// inside it, and the root repo pit's .pit, as untracked files, which cmd would pick up.
+func keptOut(w *workspace.Workspace, cmd string, targets []workspace.Target) error {
+	for _, b := range w.IgnoreBlocks() {
+		if b.UpToDate() || !slices.ContainsFunc(targets, func(t workspace.Target) bool { return t.Repo == b.Repo }) {
+			continue
+		}
+		if b.Repo.IsRoot() {
+			return fmt.Errorf("%s: .gitignore doesn't list the current externals, so the root repo would pick up their clones; run pit sync first",
+				cmd)
+		}
+		return fmt.Errorf("%s: %s of %s doesn't list the current externals inside it, so the repo would pick up their clones; run pit sync first",
+			cmd, b.Name(), b.Repo.Name)
+	}
+	return nil
 }
 
 func cmdRestore(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("restore", args, spec{passthrough: true})
+	p, err := parseArgs("restore", args, spec{values: []string{"s|source"}, passthrough: true, flags: "SWpqm23"})
 	if err != nil {
 		return err
 	}
-	if len(p.paths) == 0 {
+	if onlyExclusions(p.paths) {
 		return errors.New("restore: give the paths to restore (\".\" for everything below the current directory)")
 	}
-	targets, err := p.targets(w)
+	has := tracks
+	if len(p.vals["source"]) > 0 {
+		source := p.last("source")
+		p.opts = append(p.opts, "--source="+source)
+		has = func(r *workspace.Repo, pathspec string) bool { // files that only the source has can be restored, too
+			files, err := git.Output(r.Dir, "ls-files", "--with-tree="+source, "--", pathspec)
+			return err == nil && files != "" || tracks(r, pathspec)
+		}
+	}
+	targets, err := p.owned(w, "restore", has)
 	if err != nil {
 		return err
 	}
-	// A directory with externals below, in which the repo has nothing of its own, is restored in the externals only.
-	var owning []workspace.Target
-	for _, t := range targets {
-		if t = ownPathspecs(t); len(t.Pathspecs) > 0 {
-			owning = append(owning, t)
-		}
-	}
-	return sequence("restore", owning, interactive(p.opts), func(t workspace.Target) []string {
+	return sequence("restore", targets, interactive(p.opts), func(t workspace.Target) []string {
 		return pathspecArgs(append([]string{"restore"}, p.opts...), t)
 	})
 }
@@ -129,7 +217,7 @@ func cmdRestore(w *workspace.Workspace, args []string) error {
 // cmdRm removes files from the work trees and the indexes, each path in the repo that owns it. In one repo, git rm removes nothing when one
 // of its paths fails git's checks; pit extends that to all repos by running git rm --dry-run in each first.
 func cmdRm(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("rm", args, spec{bools: []string{"recursive"}, passthrough: true})
+	p, err := parseArgs("rm", args, spec{bools: []string{"recursive"}, passthrough: true, flags: "fnq"})
 	if err != nil {
 		return err
 	}
@@ -139,17 +227,17 @@ func cmdRm(w *workspace.Workspace, args []string) error {
 			return fmt.Errorf("rm: unknown repo %q; -r selects repos in pit, so remove a directory with --recursive (git rm -r)", n)
 		}
 	}
-	if len(p.paths) == 0 {
+	if onlyExclusions(p.paths) {
 		return errors.New("rm: give the paths to remove")
 	}
-	targets, err := p.targets(w)
+	targets, err := p.owned(w, "rm", tracks)
 	if err != nil {
 		return err
 	}
-	// An external's directory, or a directory above it, routes to all of the external: removing that would empty the repo.
+	// An external's directory, or a directory above it, routes to all of the external, as does "*": removing that would empty the repo.
 	var whole []string
 	for _, t := range targets {
-		if !t.Repo.IsRoot() && slices.Contains(t.Pathspecs, ".") {
+		if !t.Repo.IsRoot() && slices.ContainsFunc(t.Pathspecs, workspace.Whole) {
 			whole = append(whole, t.Repo.Name)
 		}
 	}
@@ -180,11 +268,7 @@ func cmdRm(w *workspace.Workspace, args []string) error {
 		}
 		failing = append(failing, targets[i].Repo.Label())
 		header(targets[i].Repo)
-		if out := strings.TrimRight(string(c.out), "\n"); out != "" {
-			fmt.Println(out)
-		} else {
-			ui.Error("%s", c.err)
-		}
+		printOutput(c.out, c.err)
 		ui.End()
 	}
 	if len(failing) > 0 {
@@ -197,7 +281,7 @@ func cmdRm(w *workspace.Workspace, args []string) error {
 // cmdMv moves or renames files with git mv in the repo that owns them. A move has one destination, so it runs in one repo: git can't move
 // files from one repo to another, and git mv checks all its sources before it moves any.
 func cmdMv(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("mv", args, spec{passthrough: true})
+	p, err := parseArgs("mv", args, spec{passthrough: true, flags: "fknv"})
 	if err != nil {
 		return err
 	}
@@ -216,12 +300,11 @@ func cmdMv(w *workspace.Workspace, args []string) error {
 		return fmt.Errorf("mv: %s: not inside any repo of %s", dest, w.Root)
 	}
 	// Into an existing directory, as git moves it, each source keeps its name; its new path may then lie in an external below dest.
-	abs := dest
-	if !filepath.IsAbs(abs) {
-		abs = filepath.Join(w.Cwd, dest)
-	}
-	info, err := os.Stat(abs)
+	info, err := os.Stat(w.Abs(dest))
 	into := err == nil && info.IsDir()
+	if !into && os.IsPathSeparator(dest[len(dest)-1]) {
+		return fmt.Errorf("mv: %s: no such directory; nothing was moved", dest)
+	}
 
 	var problems []string
 	specs := make([]string, 0, len(p.paths))
@@ -278,36 +361,22 @@ func cmdMv(w *workspace.Workspace, args []string) error {
 	})
 }
 
-// ownPathspecs leaves out t's pathspecs that are directories with externals below in which the repo has nothing of its own. git commands
-// that insist on a pathspec matching something, like restore, commit or stash, fail for them.
-func ownPathspecs(t workspace.Target) workspace.Target {
-	t.Pathspecs = slices.DeleteFunc(slices.Clone(t.Pathspecs), func(spec string) bool {
-		return slices.Contains(t.Shared, spec) && !hasFiles(t.Repo, spec)
-	})
-	return t
-}
-
-// hasFiles reports whether the repo has files of its own in pathspec: tracked ones, or deleted ones still to restore. If that can't be
-// told, it says yes, and git reports what is wrong.
-func hasFiles(r *workspace.Repo, pathspec string) bool {
-	if tracked, err := git.Output(r.Dir, "ls-files", "--", pathspec); err != nil || tracked != "" {
-		return true
-	}
-	s, err := workspace.ReadStatus(r, []string{pathspec})
-	return err != nil || s.TrackedChanges()
-}
-
 // diffSummaries are the git diff options for output that lists files with paths relative to the repo, where a patch has headers.
 var diffSummaries = []string{"--stat", "--numstat", "--shortstat", "--dirstat", "--cumulative", "--summary", "--compact-summary",
-	"--name-only", "--name-status", "--raw"}
+	"--name-only", "--name-status", "--raw", "--check"}
 
 // listsFiles reports whether the diff options ask for a list of files instead of a patch. The prefixes put a repo's location into the paths
 // of a patch only, so such a list gets a block per repo, which makes clear whose files they are.
-func listsFiles(opts []string) bool {
-	return slices.ContainsFunc(opts, func(o string) bool {
-		name, _, _ := strings.Cut(o, "=")
-		return slices.Contains(diffSummaries, name)
-	})
+func listsFiles(opts []string) bool { return hasOpt(opts, diffSummaries...) }
+
+// foundSomething reports whether git diff or show failed only to tell by its exit status that there are differences (--exit-code, --quiet)
+// or problems with them (--check).
+func foundSomething(err error, opts []string) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	return exit.ExitCode() == 1 || hasOpt(opts, "--check") && (exit.ExitCode() == 2 || exit.ExitCode() == 3)
 }
 
 // cmdDiff prints the diffs of all repos as one diff of the whole tree: each repo's paths are prefixed with its path below the root.
@@ -320,6 +389,9 @@ func cmdDiff(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := p.checkPaths(w, "diff", noRevisions("diff")); err != nil {
+		return err
+	}
 	blocks := listsFiles(p.opts)
 	differs := false
 	var failed []string
@@ -329,20 +401,24 @@ func cmdDiff(w *workspace.Workspace, args []string) error {
 		}
 		prefix := t.Repo.RootRelative()
 		gitArgs := []string{"--no-pager", "diff", "--src-prefix=a/" + prefix, "--dst-prefix=b/" + prefix}
+		gitArgs = append(gitArgs, p.opts...)
 		if blocks {
-			if git.OK(t.Repo.Dir, pathspecArgs(append(append(gitArgs, p.opts...), "--quiet"), t)...) {
-				continue // no differences, no block
+			look := gitArgs
+			if !hasOpt(p.opts, "--check") { // which tells by its exit status already, and --quiet would keep it from looking
+				look = append(slices.Clone(gitArgs), "--quiet")
+			}
+			if git.OK(t.Repo.Dir, pathspecArgs(slices.Clone(look), t)...) {
+				continue // nothing to show, no block
 			}
 			header(t.Repo)
 		}
-		err := git.Pass(t.Repo.Dir, pathspecArgs(append(gitArgs, p.opts...), t)...)
+		err := git.Pass(t.Repo.Dir, pathspecArgs(gitArgs, t)...)
 		if blocks {
 			ui.End()
 		}
-		var exit *exec.ExitError
 		switch {
 		case err == nil:
-		case errors.As(err, &exit) && exit.ExitCode() == 1: // --exit-code / --quiet: there are differences
+		case foundSomething(err, p.opts):
 			differs = true
 		default:
 			failed = append(failed, t.Repo.Label())
@@ -360,7 +436,7 @@ func cmdDiff(w *workspace.Workspace, args []string) error {
 // cmdGrep runs git grep in all repos in parallel. As git prints the paths relative to the repo, each repo with matches gets a block.
 // Like git grep, it fails if nothing matched anywhere.
 func cmdGrep(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("grep", args, spec{values: []string{"e"}, passthrough: true})
+	p, err := parseArgs("grep", args, spec{values: []string{"e"}, passthrough: true, flags: "aIiwvhHEGPFnlLzocqpW"})
 	if err != nil {
 		return err
 	}
@@ -370,9 +446,15 @@ func cmdGrep(w *workspace.Workspace, args []string) error {
 			return errors.New("grep: give the pattern to search for")
 		}
 		patterns, p.paths = p.paths[:1], p.paths[1:]
+		if len(p.named) > 0 {
+			p.named = p.named[1:]
+		}
 	}
 	targets, err := p.targets(w)
 	if err != nil {
+		return err
+	}
+	if err := p.checkPaths(w, "grep", noRevisions("grep")); err != nil {
 		return err
 	}
 	gitArgs := []string{"grep"}
@@ -404,16 +486,11 @@ func cmdGrep(w *workspace.Workspace, args []string) error {
 		default:
 			failed = append(failed, targets[i].Repo.Label())
 		}
-		out := strings.TrimRight(string(res.out), "\n")
-		if out == "" && res.err == nil {
+		if len(res.out) == 0 && res.err == nil {
 			continue // -q
 		}
 		header(targets[i].Repo)
-		if out != "" {
-			fmt.Println(out)
-		} else {
-			ui.Error("%s", res.err)
-		}
+		printOutput(res.out, res.err)
 		ui.End()
 	}
 	switch {

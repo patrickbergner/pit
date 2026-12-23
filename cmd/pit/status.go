@@ -22,7 +22,7 @@ func readStatuses(targets []workspace.Target) []repoStatus {
 		var specs []string
 		for _, t := range targets {
 			if t.Repo == r {
-				specs = t.Pathspecs
+				specs = t.Args()
 			}
 		}
 		st, err := workspace.ReadStatus(r, specs)
@@ -54,7 +54,7 @@ func (s repoStatus) notes() []string {
 	switch {
 	case s.Detached:
 		n = append(n, "HEAD detached")
-	case s.repo.Ext != nil && s.Branch != s.repo.Ext.Branch:
+	case s.offReference():
 		n = append(n, "expected "+s.repo.Ext.Branch)
 	}
 	switch {
@@ -67,6 +67,9 @@ func (s repoStatus) notes() []string {
 	}
 	return n
 }
+
+// offReference reports whether an external has another branch checked out than its reference branch.
+func (s repoStatus) offReference() bool { return s.repo.Ext != nil && s.Branch != s.repo.Ext.Branch }
 
 func (s repoStatus) branchLabel() string {
 	if s.Detached {
@@ -95,8 +98,11 @@ func cmdStatus(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := p.checkPaths(w, "status", ""); err != nil {
+		return err
+	}
 	if p.on("fetch") {
-		if err := fetchAll(repos(targets), nil, true); err != nil {
+		if err := fetchAll(w, repos(targets), nil, true); err != nil {
 			return err
 		}
 	}

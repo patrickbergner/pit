@@ -43,7 +43,8 @@ func cmdTag(w *workspace.Workspace, args []string) error {
 	return nil
 }
 
-// cmdPushTag tags HEAD of the selected repos, then pushes them as pit push does, the new tag along with the branch.
+// cmdPushTag tags HEAD of the selected repos, then pushes them as pit push does, the new tag along with the branch. Everything that would
+// keep a tag from being pushed is checked before any is made.
 func cmdPushTag(w *workspace.Workspace, args []string) error {
 	p, err := parseArgs("pushtag", args, spec{bools: []string{"i|interactive", "y|yes"}})
 	if err != nil {
@@ -53,7 +54,6 @@ func cmdPushTag(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
-	// everything that can stop the push comes before the tags are made
 	if err := pushOptions(p); err != nil {
 		return err
 	}
@@ -97,6 +97,18 @@ func cmdPushTag(w *workspace.Workspace, args []string) error {
 			problems = append(problems, fmt.Sprintf("%s: %s already has a tag %s", repos[i].Label(), rt.remote, name))
 		}
 	}
+	if len(problems) == 0 {
+		if err := fetchAll(w, repos, keepTags, true); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if len(problems) == 0 {
+		for _, s := range readStatuses(targetsOf(repos)) {
+			if why := keepsTags(s); why != "" {
+				problems = append(problems, s.repo.Label()+": "+why)
+			}
+		}
+	}
 	if len(problems) > 0 {
 		for _, pr := range problems {
 			ui.Error("%s", pr)
@@ -106,11 +118,7 @@ func cmdPushTag(w *workspace.Workspace, args []string) error {
 	if err := createTags("pushtag", repos, name); err != nil {
 		return err
 	}
-	labels := make([]string, len(repos))
-	for i, r := range repos {
-		labels[i] = r.Label()
-	}
-	ui.Note("tagged %s in %s", name, strings.Join(labels, ", "))
+	ui.Note("tagged %s in %s", name, strings.Join(labels(targetsOf(repos)), ", "))
 
 	pushed, err := pushRepos(w, p, repos)
 	var local []string
@@ -125,6 +133,25 @@ func cmdPushTag(w *workspace.Workspace, args []string) error {
 	return err
 }
 
+// keepsTags tells why pit push wouldn't push a new tag on HEAD along with the repo's branch, "" if it would.
+func keepsTags(s repoStatus) string {
+	switch {
+	case s.err != nil:
+		return s.err.Error()
+	case s.Unborn:
+		return "has no commits yet"
+	case s.Detached:
+		return "HEAD is detached, and pit push pushes tags along with their branch; switch to the branch first"
+	case s.UpstreamGone:
+		return fmt.Sprintf("the upstream %s of %s is gone; publish the branch again with git push -u first", s.Upstream, s.Branch)
+	case tagRemote(s) == "":
+		return "there is no remote to push the tag to; pit tag makes one that stays local"
+	case s.Ahead > 0 && s.Behind > 0:
+		return fmt.Sprintf("%s and %s have diverged (↑%d ↓%d); pit pull first", s.Branch, s.Upstream, s.Ahead, s.Behind)
+	}
+	return ""
+}
+
 // tagTargets returns the tag name and the repos to tag. Each repo has versions of its own, so they must be selected.
 func tagTargets(w *workspace.Workspace, p *parsed, cmd string) (string, []*workspace.Repo, error) {
 	if len(p.paths) != 1 {
@@ -133,6 +160,10 @@ func tagTargets(w *workspace.Workspace, p *parsed, cmd string) (string, []*works
 	if !p.narrowed() {
 		return "", nil, fmt.Errorf("%s: give the repos to tag with -r or -g; each has versions of its own", cmd)
 	}
+	name := p.paths[0]
+	if strings.HasPrefix(name, "-") || !git.OK("", "check-ref-format", "refs/tags/"+name) {
+		return "", nil, fmt.Errorf("%s: %q isn't a valid tag name", cmd, name)
+	}
 	repos, err := p.selected(w)
 	if err != nil {
 		return "", nil, err
@@ -140,14 +171,11 @@ func tagTargets(w *workspace.Workspace, p *parsed, cmd string) (string, []*works
 	if len(repos) == 0 {
 		return "", nil, fmt.Errorf("%s: none of the selected repos is cloned", cmd)
 	}
-	return p.paths[0], repos, nil
+	return name, repos, nil
 }
 
 // createTags tags HEAD of each repo with name, after checking that all of them can be tagged.
 func createTags(cmd string, repos []*workspace.Repo, name string) error {
-	if !git.OK("", "check-ref-format", "refs/tags/"+name) {
-		return fmt.Errorf("%s: %q isn't a valid tag name", cmd, name)
-	}
 	var problems []string
 	for _, r := range repos {
 		switch {
@@ -165,7 +193,8 @@ func createTags(cmd string, repos []*workspace.Repo, name string) error {
 	}
 	var done []string
 	for _, r := range repos {
-		if _, err := git.Output(r.Dir, "tag", name); err != nil {
+		// lightweight, also with tag.gpgSign, which would make a signed tag with a message to edit
+		if _, err := git.Output(r.Dir, "tag", "--no-sign", name); err != nil {
 			if len(done) > 0 {
 				ui.Note("tagged: %s", strings.Join(done, ", "))
 			}
@@ -190,6 +219,13 @@ func tagOverview(w *workspace.Workspace, p *parsed) error {
 		tag, err := git.Output(r.Dir, "describe", "--tags", "--abbrev=0", "HEAD")
 		if err != nil || tag == "" {
 			return latest{} // no commits, or no tag on them
+		}
+		// Of several tags on one commit, git describe takes the annotated tag made last. Lightweight tags have no dates, and it takes any of
+		// them, so there the highest version counts.
+		if kind, _ := git.Output(r.Dir, "cat-file", "-t", "refs/tags/"+tag); kind == "commit" {
+			if tags, err := tagNames(r, "--points-at=refs/tags/"+tag, "--sort=-version:refname"); err == nil && len(tags) > 0 {
+				tag = tags[0]
+			}
 		}
 		n, _ := git.Output(r.Dir, "rev-list", "--count", "refs/tags/"+tag+"..HEAD")
 		since, _ := strconv.Atoi(n)

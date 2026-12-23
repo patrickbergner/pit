@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -26,6 +25,7 @@ type commitStep struct {
 	Paths  []string `json:"paths,omitempty"`  // commit just these, as git commit <paths> does
 	Amend  string   `json:"amend,omitempty"`  // commit to amend; HEAD must still be it
 	Revert string   `json:"revert,omitempty"` // commit to revert first, with git revert --no-commit
+	From   string   `json:"from,omitempty"`   // where HEAD was when pit started to revert it
 	Hash   string   `json:"hash,omitempty"`   // the new commit, once made
 }
 
@@ -49,18 +49,19 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
-	msgGiven := len(p.vals["message"]) > 0 || p.last("file") != ""
+	msgGiven, err := messageGiven(p, "commit")
 	switch {
+	case err != nil:
+		return err
 	case p.on("continue") || p.on("abort"):
-		if p.on("continue") && p.on("abort") || msgGiven || p.on("amend") || p.on("all") || p.narrowed() || len(p.paths) > 0 {
-			return errors.New("commit: --continue and --abort take no other options")
+		if p.on("continue") && p.on("abort") || p.on("abort") && p.on("no-verify") || msgGiven || p.on("no-edit") || p.on("amend") ||
+			p.on("all") || p.narrowed() || len(p.paths) > 0 {
+			return errors.New("commit: --continue and --abort take no other options, except for --continue -n, which skips the hooks")
 		}
 	case p.on("amend") && p.narrowed():
 		return errors.New("commit: --amend covers the repos of the last pit commit; it doesn't take -r or -g")
 	case len(p.paths) > 0 && (p.on("all") || p.on("amend")):
 		return errors.New("commit: paths don't go with -a or --amend")
-	case p.on("no-edit") && msgGiven:
-		return errors.New("commit: --no-edit and a message exclude each other")
 	case p.on("no-edit") && !p.on("amend"):
 		return errors.New("commit: --no-edit only goes with --amend")
 	}
@@ -82,6 +83,7 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 		if !inProgress {
 			return errors.New("commit: no pit commit in progress")
 		}
+		plan.NoVerify = plan.NoVerify || p.on("no-verify")
 		return runPlan(w, &plan)
 	case inProgress:
 		reportPlan(&plan)
@@ -97,7 +99,7 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 	}
 
 	// Fresh commits in the repos with something to commit; with paths, in the repos owning them, of just those paths
-	targets, err := commitTargets(w, p)
+	targets, err := p.owned(w, "commit", tracks)
 	if err != nil {
 		return err
 	}
@@ -111,7 +113,7 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 	}
 	// Pre-flight: everything that would foreseeably fail, for all repos at once
 	var problems []string
-	var unstaged []string
+	var unstaged, inside []string
 	for _, t := range targets {
 		r, s := t.Repo, statuses[t.Repo.Name]
 		switch {
@@ -120,8 +122,11 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 			// whether it has something to commit is unknown, so it can't be left out silently
 			problems = append(problems, fmt.Sprintf("%s: %s", r.Label(), s.err))
 		case hasWork(s, plan.All || len(t.Pathspecs) > 0):
-			plan.Steps = append(plan.Steps, commitStep{Repo: r.Name, Paths: t.Pathspecs})
-		case !s.Clean() && !s.Conflicts():
+			plan.Steps = append(plan.Steps, commitStep{Repo: r.Name, Paths: t.Args()})
+		case s.Clean() || s.Conflicts():
+		case !slices.ContainsFunc(s.Entries, func(e workspace.Entry) bool { return !e.Inside() }):
+			inside = append(inside, r.Label())
+		default:
 			unstaged = append(unstaged, r.Label())
 		}
 	}
@@ -135,6 +140,8 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 			return errors.New("nothing to commit in these paths")
 		case len(unstaged) > 0:
 			return fmt.Errorf("nothing staged to commit in any repo (changes in %s; use pit add or pit commit -a)", strings.Join(unstaged, ", "))
+		case len(inside) > 0:
+			return fmt.Errorf("nothing to commit; in %s, only files inside a submodule changed, which are to be committed there", strings.Join(inside, ", "))
 		}
 		return errors.New("nothing to commit, all repos clean")
 	}
@@ -169,23 +176,16 @@ func cmdCommit(w *workspace.Workspace, args []string) error {
 	return runPlan(w, &plan)
 }
 
-// commitTargets returns the repos pit commit looks at: the selected ones, or with paths, the ones owning them, each with its paths.
-func commitTargets(w *workspace.Workspace, p *parsed) ([]workspace.Target, error) {
-	if len(p.paths) == 0 {
-		repos, err := p.selected(w)
-		return targetsOf(repos), err
+// messageGiven reports whether the options for pit commit or revert give a message. Like git, pit takes it from -m or from -F, not both.
+func messageGiven(p *parsed, cmd string) (bool, error) {
+	m, f := len(p.vals["message"]) > 0, len(p.vals["file"]) > 0
+	switch {
+	case m && f:
+		return false, fmt.Errorf("%s: -m and -F exclude each other", cmd)
+	case (m || f) && p.on("no-edit"):
+		return false, fmt.Errorf("%s: --no-edit and a message exclude each other", cmd)
 	}
-	routed, err := p.targets(w)
-	if err != nil {
-		return nil, err
-	}
-	var targets []workspace.Target
-	for _, t := range routed {
-		if t = ownPathspecs(t); len(t.Pathspecs) > 0 {
-			targets = append(targets, t)
-		}
-	}
-	return targets, nil
+	return m || f, nil
 }
 
 // unknownPaths lists the paths that git commit would refuse: those matching no file git knows, in the index or in HEAD, such as new files
@@ -197,11 +197,7 @@ func unknownPaths(targets []workspace.Target) []string {
 		if len(specs) == 0 {
 			continue
 		}
-		args := []string{"ls-files", "--error-unmatch"}
-		if git.OK(t.Repo.Dir, "rev-parse", "-q", "--verify", "HEAD") {
-			args = append(args, "--with-tree=HEAD")
-		}
-		_, err := git.Output(t.Repo.Dir, append(append(args, "--"), specs...)...)
+		err := unknownTo(t.Repo, specs...)
 		var gerr *git.Error
 		if !errors.As(err, &gerr) {
 			continue
@@ -218,14 +214,6 @@ func unknownPaths(targets []workspace.Target) []string {
 		}
 	}
 	return problems
-}
-
-func targetsOf(repos []*workspace.Repo) []workspace.Target {
-	t := make([]workspace.Target, len(repos))
-	for i, r := range repos {
-		t[i] = workspace.Target{Repo: r}
-	}
-	return t
 }
 
 func hasWork(s repoStatus, all bool) bool {
@@ -327,14 +315,10 @@ func planAmend(w *workspace.Workspace, plan *commitPlan) (string, error) {
 // commitMessage gets the message from -m, -F, the amended commit (--no-edit) or the editor.
 func commitMessage(w *workspace.Workspace, p *parsed, plan *commitPlan, statuses map[string]repoStatus, oldMessage string) (string, error) {
 	var msg string
-	edit := false
+	edited := false
 	switch {
-	case p.last("file") != "":
-		path := p.last("file")
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(w.Cwd, path)
-		}
-		data, err := os.ReadFile(path)
+	case len(p.vals["file"]) > 0:
+		data, err := os.ReadFile(w.Abs(p.last("file")))
 		if err != nil {
 			return "", err
 		}
@@ -344,14 +328,13 @@ func commitMessage(w *workspace.Workspace, p *parsed, plan *commitPlan, statuses
 	case p.on("no-edit"):
 		msg = oldMessage
 	default:
-		edit = true
+		edited = true
 		path := w.StatePath(commitMsgFile)
 		if err := w.WriteStateFile(commitMsgFile, []byte(template(oldMessage, plan, statuses))); err != nil {
 			return "", err
 		}
-		// git config --edit opens git's configured editor (GIT_EDITOR, core.editor, ...) on any file.
-		if err := git.Pass(w.Root, "config", "--file", path, "--edit"); err != nil {
-			return "", err
+		if err := edit(w.Root, path); err != nil {
+			return "", fmt.Errorf("%w; nothing was committed", err)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -360,7 +343,7 @@ func commitMessage(w *workspace.Workspace, p *parsed, plan *commitPlan, statuses
 		msg = string(data)
 	}
 	args := []string{"stripspace"}
-	if edit {
+	if edited {
 		// the template's comments start with '#', whatever core.commentChar says
 		args = []string{"-c", "core.commentChar=#", "stripspace", "--strip-comments"}
 	}
@@ -398,7 +381,7 @@ func template(oldMessage string, plan *commitPlan, statuses map[string]repoStatu
 		}
 		for _, e := range s.Entries {
 			// with paths, their changes are committed whether staged or not
-			if e.Untracked() || (!plan.All && len(st.Paths) == 0 && e.XY[0] == ' ') {
+			if e.Untracked() || e.Inside() || (!plan.All && len(st.Paths) == 0 && e.XY[0] == ' ') {
 				continue
 			}
 			path := e.Path
@@ -474,12 +457,37 @@ func commitIn(r *workspace.Repo, st *commitStep, plan *commitPlan, msgFile strin
 		if err != nil {
 			return err
 		}
-		// After a conflict, the revert is underway already; git commit finishes it.
+		// After a conflict, the revert is underway already, and git commit finishes it. git says to do that with git revert --continue,
+		// which makes the commit as well.
 		if s.Operation != "reverting" {
+			if st.From != "" {
+				made, err := git.Output(r.Dir, "log", "-1", "--format=%H", "--fixed-strings", "--grep=This reverts commit "+st.Revert,
+					st.From+"..HEAD")
+				if err != nil {
+					return err
+				}
+				if made != "" {
+					ui.Note("%.7s reverts it already", made)
+					st.Hash = made
+					return nil
+				}
+			}
+			if st.From, err = git.Output(r.Dir, "rev-parse", "HEAD"); err != nil {
+				return err
+			}
 			if err := git.Pass(r.Dir, "revert", "--no-commit", st.Revert); err != nil {
 				return fmt.Errorf("%s: git revert of %.7s failed; resolve the conflicts there and git add the files, "+
 					"then pit commit --continue (or git revert --abort there, then pit commit --abort)", r.Label(), st.Revert)
 			}
+			if s, err = workspace.ReadStatus(r, nil); err != nil {
+				return err
+			}
+		}
+		// Nothing is left of it if the commit was reverted before, or the conflicts were resolved that way.
+		if !s.Staged() && !s.Conflicts() {
+			ui.Note("nothing to revert anymore, skipped")
+			st.Hash = "-"
+			return gitDo(r.Dir, "revert", "--quit")
 		}
 	default:
 		s, err := workspace.ReadStatus(r, st.Paths)
@@ -551,8 +559,8 @@ func cmdRevert(w *workspace.Workspace, args []string) error {
 	if len(p.paths) != 1 {
 		return errors.New("revert: give a commit of the pit commit to revert (pit log shows them)")
 	}
-	if p.on("no-edit") && (len(p.vals["message"]) > 0 || p.last("file") != "") {
-		return errors.New("revert: --no-edit and a message exclude each other")
+	if _, err := messageGiven(p, "revert"); err != nil {
+		return err
 	}
 	var plan commitPlan
 	if inProgress, err := w.ReadState(inProgressFile, &plan); err != nil {

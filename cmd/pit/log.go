@@ -72,7 +72,7 @@ func cmdLog(w *workspace.Workspace, args []string) error {
 			args[i] = "-n" + a[1:]
 		}
 	}
-	p, err := parseArgs("log", args, spec{bools: []string{"oneline"}, values: []string{"n|max-count"}, passthrough: true})
+	p, err := parseArgs("log", args, spec{bools: []string{"oneline"}, values: []string{"n|max-count"}, passthrough: true, flags: "iEFP"})
 	if err != nil {
 		return err
 	}
@@ -91,24 +91,19 @@ func cmdLog(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
-
-	type result struct {
-		commits []logCommit
-		err     error
+	if err := p.checkPaths(w, "log", noRevisions("log")); err != nil {
+		return err
 	}
-	results := eachTarget(targets, func(t workspace.Target) result {
-		c, err := readLog(t.Repo, count, p.opts, t.Pathspecs)
-		return result{c, err}
-	})
+
 	var lists [][]logCommit
 	failed := false
-	for i, res := range results {
-		if res.err != nil {
-			ui.Error("%s: %s", targets[i].Repo.Label(), res.err)
+	for i, l := range readLogs(targets, count, p.opts) {
+		if l.err != nil {
+			ui.Error("%s: %s", targets[i].Repo.Label(), l.err)
 			failed = true
 			continue
 		}
-		lists = append(lists, res.commits)
+		lists = append(lists, l.commits)
 	}
 
 	for _, e := range groupLog(mergeLogs(lists), count, repos(targets)) {
@@ -118,6 +113,45 @@ func cmdLog(w *workspace.Workspace, args []string) error {
 		return errSilent
 	}
 	return nil
+}
+
+// repoLog is a repo's log, or the newest part of it.
+type repoLog struct {
+	commits []logCommit
+	all     bool // nothing older is left
+	err     error
+}
+
+// readLogs reads the logs of the targets' repos as far back as it takes to tell the newest count entries. That is further than count
+// commits: which entry a commit belongs to depends on those made shortly before, too (see groupCommits).
+func readLogs(targets []workspace.Target, count int, opts []string) []repoLog {
+	read := func(t workspace.Target, n int) repoLog {
+		c, err := readLog(t.Repo, n, opts, t.Args())
+		return repoLog{c, len(c) < n, err}
+	}
+	n := count + 20 // mostly enough for one go
+	logs := map[*workspace.Repo]repoLog{}
+	// A repo has at most one commit in an entry, so its newest count commits are in as many entries, and older ones aren't shown.
+	var oldest time.Time
+	for i, l := range eachTarget(targets, func(t workspace.Target) repoLog { return read(t, n) }) {
+		logs[targets[i].Repo] = l
+		if len(l.commits) >= count {
+			last := slices.MinFunc(l.commits[:count], func(a, b logCommit) int { return a.committed.Compare(b.committed) })
+			if last.committed.After(oldest) {
+				oldest = last.committed
+			}
+		}
+	}
+	// the commits of an entry are each within groupWindow of the next, as are those that could take their place
+	from := oldest.Add(-time.Duration(len(targets)+1) * groupWindow)
+	return eachTarget(targets, func(t workspace.Target) repoLog {
+		l := logs[t.Repo]
+		for n := n; l.err == nil && !l.all && l.commits[len(l.commits)-1].committed.After(from); {
+			n *= 4
+			l = read(t, n)
+		}
+		return l
+	})
 }
 
 // readLog reads up to count commits of the repo's log, all if count is 0. extra are git log options and revisions (HEAD if none), pathspecs
@@ -277,13 +311,15 @@ func cmdShow(w *workspace.Workspace, args []string) error {
 	}
 	printEntry(e, false)
 	blocks := listsFiles(p.opts)
+	found := false
 	var failed []string
 	for _, d := range e.commits {
 		if err := stopped(); err != nil {
 			return err
 		}
 		prefix := d.repo.RootRelative()
-		gitArgs := append([]string{"--no-pager", "show", "--format=", "--src-prefix=a/" + prefix, "--dst-prefix=b/" + prefix}, p.opts...)
+		gitArgs := append([]string{"--no-pager", "show", "--format=", "--no-show-signature", "--src-prefix=a/" + prefix,
+			"--dst-prefix=b/" + prefix}, p.opts...)
 		if blocks {
 			header(d.repo)
 		}
@@ -291,12 +327,17 @@ func cmdShow(w *workspace.Workspace, args []string) error {
 		if blocks {
 			ui.End()
 		}
-		if err != nil {
+		if foundSomething(err, p.opts) {
+			found = true
+		} else if err != nil {
 			failed = append(failed, d.repo.Label())
 		}
 	}
 	if len(failed) > 0 {
 		return fmt.Errorf("show failed in %s", strings.Join(failed, ", "))
+	}
+	if found {
+		return errSilent
 	}
 	return nil
 }
@@ -344,7 +385,7 @@ next:
 		// the entries started last are the closest in time
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := &entries[i]
-			if e.commits[len(e.commits)-1].committed.Sub(c.committed) > groupWindow {
+			if e.commits[len(e.commits)-1].committed.Sub(c.committed).Abs() > groupWindow {
 				continue
 			}
 			if e.commits[0].email == c.email && e.commits[0].message == c.message && !e.has(c.repo) && !e.betterMatch(c, commits) {

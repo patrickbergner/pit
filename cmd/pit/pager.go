@@ -1,10 +1,8 @@
 package main
 
 import (
+	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -20,9 +18,10 @@ var pagerQuit atomic.Bool
 
 // pager is a running pager that pit's output goes through.
 type pager struct {
-	in             *os.File // the pager's input, which os.Stdout (and os.Stderr) point to while it runs
-	stdout, stderr *os.File // the real ones
-	done           chan struct{}
+	name           string
+	in             *os.File   // the pager's input, which os.Stdout (and os.Stderr) point to while it runs
+	stdout, stderr *os.File   // the real ones
+	done           chan error // gets how the pager ended
 }
 
 // startPager sends stdout, and stderr if that is a terminal too, through the pager git would use (GIT_PAGER, core.pager, PAGER, else
@@ -36,7 +35,7 @@ func startPager(root string) *pager {
 	if name = strings.TrimSpace(name); err != nil || name == "" || name == "cat" {
 		return nil
 	}
-	cmd := pagerCommand(name)
+	cmd := shellCommand(name)
 	if cmd == nil {
 		return nil
 	}
@@ -49,7 +48,7 @@ func startPager(root string) *pager {
 	if err != nil {
 		return nil
 	}
-	p := &pager{in: w, stdout: os.Stdout, stderr: os.Stderr, done: make(chan struct{})}
+	p := &pager{name: name, in: w, stdout: os.Stdout, stderr: os.Stderr, done: make(chan error, 1)}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = r, os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		r.Close()
@@ -58,9 +57,9 @@ func startPager(root string) *pager {
 	}
 	r.Close()
 	go func() {
-		cmd.Wait()
+		err := cmd.Wait()
 		pagerQuit.Store(true)
-		close(p.done)
+		p.done <- err
 	}()
 	os.Stdout = w
 	if ui.Terminal(p.stderr) {
@@ -70,58 +69,15 @@ func startPager(root string) *pager {
 	return p
 }
 
-// stop ends the pager's input, waits until the user has quit it and gives pit its stdout and stderr back. It reports whether the pager
-// had quit before, without showing everything.
-func (p *pager) stop() (quitEarly bool) {
+// stop ends the pager's input, waits until the user has quit it and gives pit its stdout and stderr back. It reports whether the pager had
+// quit before, without showing everything, or the error if it failed, as when it isn't installed: then what pit printed is lost.
+func (p *pager) stop() (quitEarly bool, err error) {
 	quitEarly = pagerQuit.Load()
 	p.in.Close()
-	<-p.done
+	err = <-p.done
 	os.Stdout, os.Stderr = p.stdout, p.stderr
-	return quitEarly
-}
-
-// pagerCommand returns the command that runs the pager: through sh, as git runs it, which on Windows is the sh of Git for Windows, with
-// its usr/bin on PATH for less. Without a shell, a pager that is a plain program name runs directly.
-func pagerCommand(name string) *exec.Cmd {
-	sh, bin := shell()
-	if sh == "" {
-		if strings.ContainsAny(name, " \t'\"|&;<>()$`\\*?[#~=%") {
-			return nil
-		}
-		path, err := exec.LookPath(name)
-		if err != nil {
-			return nil
-		}
-		cmd := exec.Command(path)
-		cmd.Env = os.Environ()
-		return cmd
-	}
-	cmd := exec.Command(sh, "-c", name)
-	cmd.Env = os.Environ()
-	if bin != "" {
-		cmd.Env = append(cmd.Env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	}
-	return cmd
-}
-
-// shell finds sh: on PATH, or on Windows in the Git for Windows installation that git comes from, whose usr/bin it also returns.
-func shell() (sh, bin string) {
-	if path, err := exec.LookPath("sh"); err == nil {
-		return path, ""
-	}
-	if runtime.GOOS != "windows" {
-		return "", ""
-	}
-	gitExe, err := git.Path()
 	if err != nil {
-		return "", ""
+		return false, fmt.Errorf("the pager '%s' failed (%v); --no-pager prints without it", p.name, err)
 	}
-	// git.exe is in cmd/, bin/, mingw64/bin/ or mingw64/libexec/git-core/ of the installation
-	for dir, i := filepath.Dir(gitExe), 0; i < 4; dir, i = filepath.Dir(dir), i+1 {
-		bin := filepath.Join(dir, "usr", "bin")
-		if _, err := os.Stat(filepath.Join(bin, "sh.exe")); err == nil {
-			return filepath.Join(bin, "sh.exe"), bin
-		}
-	}
-	return "", ""
+	return quitEarly, nil
 }

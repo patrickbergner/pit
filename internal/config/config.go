@@ -204,19 +204,37 @@ func checkPath(p string) error {
 		return errors.New("must not end with '/'")
 	}
 	for i, seg := range strings.Split(p, "/") {
+		name := nameOnDisk(seg)
 		switch {
-		case seg == "" || seg == "." || seg == "..":
+		case name == "" || seg == "." || seg == "..":
 			return errors.New("must be a plain relative path without empty, '.' or '..' segments")
 		case strings.HasPrefix(seg, "-"):
 			return errors.New("must not have segments starting with '-'")
-		case strings.EqualFold(seg, ".git"):
+		case name == ".git" || shortGit.MatchString(name):
 			return errors.New("must not contain a .git directory")
-		case i == 0 && strings.EqualFold(seg, StateDir):
+		case i == 0 && name == StateDir:
 			return errors.New("must not lie in pit's " + StateDir + " directory")
 		}
 	}
 	return nil
 }
+
+// nameOnDisk returns the name, in lower case, that a file system may make of a path segment: Windows drops dots and spaces at its end and
+// takes what follows a ':' for a stream of the file, and macOS ignores invisible characters. The config means the same everywhere, so a
+// segment that leads into .git on one system is refused on all.
+func nameOnDisk(seg string) string {
+	seg, _, _ = strings.Cut(seg, ":")
+	seg = strings.Map(func(r rune) rune {
+		if r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x206a && r <= 0x206f || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, seg)
+	return strings.ToLower(strings.TrimRight(seg, ". "))
+}
+
+// shortGit matches the short name that Windows gives .git.
+var shortGit = regexp.MustCompile(`^git~[0-9]+$`)
 
 // Groups returns all group names, in the order they first appear.
 func (c *Config) Groups() []string {

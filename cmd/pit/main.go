@@ -44,7 +44,9 @@ Selecting repos (default: all, wherever you run pit):
   -r <repo>                 A repo by name; "." is the root repo
   -g <group>                The externals in a group; -g 'a,b' those in
                             both a and b, -g 'a,!b' those in a but not b
-  <path>...                 The repos owning these paths
+  <path>...                 The repos owning these paths, for a directory also
+                            the externals below; '*.go' matches in all repos
+                            below, ':!<path>' leaves files out
   -r and -g can be repeated and combined: a repo matching any of them is
   selected.
 
@@ -52,7 +54,8 @@ Colors (default: on in a terminal, off if NO_COLOR is set):
   --color[=<when>]          always, never or auto; also for git's output
   --no-color                Same as --color=never
 
-Paging (diff, grep, log, show; default: in a terminal, with git's pager):
+Paging (diff, grep, log, show, graph, changes; default: in a terminal, with
+git's pager):
   --no-pager                Print straight to the terminal
 
 Setup:
@@ -84,7 +87,7 @@ Changes:
                             Commit in every repo with staged changes (-a:
                             with tracked changes; paths: just those), all
                             with the same message
-  commit --continue | --abort
+  commit --continue [-n] | --abort
                             Finish or forget a pit commit that stopped halfway
   commit --amend [-a] [-m <msg>]
                             Amend the last pit commit in all its repos
@@ -113,11 +116,13 @@ History of the repo you are in (or the ones -r and -g select):
 Remotes:
   fetch [<git fetch options>]
                             Fetch all repos
-  pull [<git pull options>] Pull every repo that has an upstream; externals
-                            off their reference branch are skipped
+  pull [<git pull options>] Pull every repo that has an upstream, except for
+                            externals off their reference branch and what
+                            would overwrite the clone of an external inside
   push [-n] [-i | -y] [<git push options>]
-                            Show what each repo would push, ask, then push;
-                            new tags on the pushed branch go along
+                            Show what each repo would push, and what a forced
+                            push would drop, ask, then push; new tags on the
+                            pushed branch go along
                             -n: only show; -i: ask; -y: don't ask
                             (default: confirmPush, confirmPushGroups)
   refreset [-n | -y]        Make the externals' clones fresh checkouts of
@@ -132,7 +137,8 @@ Tags:
   tag                       Latest tag and commits since, per repo
   tag -r <repo> <name>      Tag HEAD of the selected repos (-r or -g)
   pushtag [-i | -y] -r <repo> <name>
-                            Tag, then push them as pit push does
+                            Tag, then push them as pit push does, unless
+                            something would keep a repo from being pushed
 
 Anything else:
   each [--] <git args>      Run a git command in each repo
@@ -154,6 +160,14 @@ var interrupted atomic.Bool
 
 // interruptCh is closed on the first such signal, ending a pending question.
 var interruptCh = make(chan struct{})
+
+// outputClosed is set when nobody reads pit's output any more, as in pit pull | head -1. Outside of Windows, writing it then brings a
+// SIGPIPE, which would end pit on the spot, in the middle of its work and with its lock left behind. Caught, it makes pit stop before the
+// next repo instead. The git processes don't inherit that and end as usual.
+var outputClosed atomic.Bool
+
+// errOutputClosed is why pit stops then.
+var errOutputClosed = errors.New("stopped, as nobody reads the output any more")
 
 func main() {
 	code := run(os.Args[1:])
@@ -177,6 +191,13 @@ func catchSignals() {
 					ui.Note("git is still running; if it waits for something, such as credentials, Ctrl-C again stops it")
 				}
 			})
+		}
+	}()
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	go func() {
+		for range pipe {
+			outputClosed.Store(true)
 		}
 	}()
 }
@@ -265,13 +286,16 @@ func run(args []string) int {
 		return 1
 	}
 	c.pages = c.pages && !noPager
-	if err := runCommand(c, args); err != nil {
-		if !errors.Is(err, errSilent) {
-			ui.Error("%s", err)
-		}
-		return 1
+	err = runCommand(c, args)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errSilent):
+	case errors.Is(err, errOutputClosed) && !c.locks: // it only shows something, to nobody
+	default:
+		ui.Error("%s", err)
 	}
-	return 0
+	return 1
 }
 
 // wantsHelp reports whether -h or --help is among a command's options. pit has one help text for all commands; passed on to git, the
@@ -307,13 +331,14 @@ func colorOptions(args []string) (rest []string, color string, err error) {
 	return rest, color, nil
 }
 
-// pagerOption takes --no-pager out of args, wherever it comes before a "--", as colorOptions does with the color options.
+// pagerOption takes --no-pager out of args, wherever it comes before a "--", as colorOptions does with the color options. After each, it is
+// git's, which pages by itself there.
 func pagerOption(args []string) (rest []string, noPager bool) {
 	for i, a := range args {
-		switch a {
-		case "--":
+		switch {
+		case a == "--" || a == "each" && len(rest) == 0:
 			return append(rest, args[i:]...), noPager
-		case "--no-pager":
+		case a == "--no-pager":
 			noPager = true
 		default:
 			rest = append(rest, a)
@@ -338,7 +363,11 @@ func runCommand(c command, args []string) (err error) {
 		if p := startPager(w.Root); p != nil {
 			// The checks' warnings go to the pager too, like everything else. Quitting it early is no failure, as with git.
 			defer func() {
-				if p.stop() {
+				quitEarly, failure := p.stop()
+				switch {
+				case failure != nil && !interrupted.Load():
+					err = failure
+				case quitEarly || errors.Is(err, errOutputClosed): // a write may notice it first
 					err = nil
 				}
 			}()
@@ -377,10 +406,13 @@ func check(w *workspace.Workspace, uncloned bool) {
 	}
 }
 
-// stopped reports a Ctrl-C, or that the pager was quit, for loops over repos.
+// stopped reports a Ctrl-C, or that nobody reads the output any more, such as when the pager was quit, for loops over repos.
 func stopped() error {
-	if interrupted.Load() || pagerQuit.Load() {
+	switch {
+	case interrupted.Load() || pagerQuit.Load():
 		return errors.New("interrupted")
+	case outputClosed.Load():
+		return errOutputClosed
 	}
 	return nil
 }

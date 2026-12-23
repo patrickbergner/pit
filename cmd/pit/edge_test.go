@@ -4,9 +4,12 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCommitUnreadableRepo(t *testing.T) {
@@ -223,4 +226,301 @@ func TestHelpOption(t *testing.T) {
 	out, _ := s.pitEnv(root, nil, "each", "-r", "a", "--", "log", "-h")
 	contains(t, out, "usage: git log")
 	lacks(t, out, "Usage: pit")
+}
+
+func TestEditorFails(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	a := s.path("forge/a")
+	s.write(a, "README.md", "first\n")
+	s.pit(root, "commit", "-am", "First")
+	head := s.git(a, "rev-parse", "HEAD")
+	s.write(a, "README.md", "second\n")
+
+	// the editor is left with an error, as with :cq in vim, to call the commit off: the template already holds a message
+	want := "the editor 'false' failed (exit status 1); nothing was committed" // GIT_EDITOR=false, see newSandbox
+	contains(t, s.pitFails(root, "commit", "--amend", "-a"), want)
+	contains(t, s.pitFails(root, "commit", "-a"), want)
+	s.git(a, "restore", ".")
+	contains(t, s.pitFails(root, "revert", head), want)
+	if got := s.git(a, "rev-parse", "HEAD"); got != head || s.exists(root, ".pit/commit-in-progress.json") {
+		t.Error("something was committed")
+	}
+	// with one that succeeds, the message can stay as it is
+	if out, err := s.pitEnv(root, []string{"GIT_EDITOR=:"}, "revert", head); err != nil {
+		t.Fatalf("revert: %v\n%s", err, out)
+	}
+	if got := s.git(a, "log", "-1", "--format=%s"); got != `Revert "First"` {
+		t.Errorf("last commit in a: %q", got)
+	}
+}
+
+func TestRevertAlreadyReverted(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	a, b := s.path("forge/a"), s.path("forge/nested/b")
+	change := func(content, message string) string {
+		t.Helper()
+		s.write(a, "README.md", content)
+		s.write(b, "README.md", content)
+		s.pit(root, "commit", "-am", message)
+		return s.git(b, "rev-parse", "HEAD")
+	}
+	reverted := func(subject string) {
+		t.Helper()
+		if s.git(b, "log", "-1", "--format=%s") != subject || s.exists(root, ".pit/commit-in-progress.json") ||
+			s.exists(a, ".git/REVERT_HEAD") {
+			t.Error("the revert wasn't finished")
+		}
+	}
+
+	// a was reverted with git before: nothing is left to do there
+	first := change("first\n", "First")
+	s.git(a, "revert", "--no-edit", "HEAD")
+	contains(t, s.pit(root, "revert", "--no-edit", first), block("a", "pit: nothing to revert anymore, skipped\n"), block("b (nested/b)", "[main "))
+	reverted(`Revert "First"`)
+
+	// a conflicts. git says to finish that with git revert --continue, which makes the commit; the rest is still pit's
+	second := change("second\n", "Second")
+	s.write(a, "README.md", "third\n")
+	s.git(a, "commit", "-qam", "Third")
+	s.pitFails(root, "revert", "--no-edit", second)
+	s.write(a, "README.md", "resolved\n")
+	s.git(a, "add", "README.md")
+	s.git(a, "-c", "core.editor=true", "-c", "core.commentChar=#", "revert", "--continue")
+	head := s.git(a, "rev-parse", "HEAD")
+	contains(t, s.pit(root, "commit", "--continue"), block("a", "pit: "+head[:7]+" reverts it already\n"), block("b (nested/b)", "[main "))
+	reverted(`Revert "Second"`)
+	if got := s.git(a, "rev-parse", "HEAD"); got != head {
+		t.Error("a got another commit")
+	}
+
+	// resolved by leaving everything as it is
+	fourth := change("fourth\n", "Fourth")
+	s.write(a, "README.md", "fifth\n")
+	s.git(a, "commit", "-qam", "Fifth")
+	s.pitFails(root, "revert", "--no-edit", fourth)
+	s.write(a, "README.md", "fifth\n")
+	s.git(a, "add", "README.md")
+	contains(t, s.pit(root, "commit", "--continue"), block("a", "pit: nothing to revert anymore, skipped\n"), block("b (nested/b)", "[main "))
+	reverted(`Revert "Fourth"`)
+}
+
+func TestCommitDirtySubmodule(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	a, b := s.path("forge/a"), s.path("forge/nested/b")
+	s.git(a, "submodule", "--quiet", "add", s.remote("mod", false), "mod")
+	s.git(a, "commit", "-qm", "Add a submodule")
+	s.write(a, "mod/README.md", "changed\n")
+	s.write(b, "README.md", "changed\n")
+
+	// changed files in a submodule are nothing a could commit or stash, so it takes no part
+	contains(t, s.pit(root, "status"), " M a/mod\n")
+	contains(t, s.pit(root, "stash"), block("b (nested/b)", "Saved working directory"))
+	s.pit(root, "stash", "pop")
+	out := s.pit(root, "commit", "-am", "Change b")
+	contains(t, out, block("b (nested/b)", "[main "))
+	lacks(t, out, "─── a")
+	contains(t, s.pitFails(root, "commit", "-am", "Again"), "nothing to commit; in a, only files inside a submodule changed")
+	// another commit checked out there is
+	s.git(s.path("forge/a/mod"), "commit", "-qam", "Change mod")
+	contains(t, s.pit(root, "commit", "-am", "Update mod"), block("a", "[main "))
+}
+
+func TestCommitOptionsThatExclude(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	a := s.path("forge/a")
+	s.write(a, ".git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")
+	if err := os.Chmod(filepath.Join(a, ".git/hooks/pre-commit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.write(a, "README.md", "changed\n")
+	s.write(s.dir, "msg.txt", "From the file\n")
+
+	contains(t, s.pitFails(root, "commit", "-am", "x", "-F", "../msg.txt"), "commit: -m and -F exclude each other")
+	contains(t, s.pitFails(root, "revert", "-m", "x", "-F", "../msg.txt", "HEAD"), "revert: -m and -F exclude each other")
+	s.pitFails(root, "commit", "-a", "-F", "../msg.txt")
+	for _, args := range [][]string{{"--continue", "--no-edit"}, {"--continue", "-m", "x"}, {"--abort", "-n"}} {
+		contains(t, s.pitFails(root, append([]string{"commit"}, args...)...), "commit: --continue and --abort take no other options")
+	}
+	// the hook still fails; -n skips it
+	s.pitFails(root, "commit", "--continue")
+	contains(t, s.pit(root, "commit", "--continue", "-n"), block("a", "[main "))
+	if got := s.git(a, "log", "-1", "--format=%s"); got != "From the file" {
+		t.Errorf("last commit in a: %q", got)
+	}
+}
+
+func TestShowSignature(t *testing.T) {
+	keygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skip("ssh-keygen not installed")
+	}
+	s := newSandbox(t)
+	root := s.standard()
+	a := s.path("forge/a")
+	key := s.path("key")
+	if out, err := s.exec(s.dir, "", nil, keygen, "-q", "-t", "ed25519", "-N", "", "-f", key); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+	s.write(s.dir, "signers", "pit@example.com "+s.read(s.dir, "key.pub"))
+	for _, kv := range [][2]string{{"gpg.format", "ssh"}, {"user.signingKey", filepath.ToSlash(key) + ".pub"},
+		{"gpg.ssh.allowedSignersFile", filepath.ToSlash(s.path("signers"))}, {"commit.gpgSign", "true"}, {"tag.gpgSign", "true"},
+		{"log.showSignature", "true"}} {
+		s.git(root, "config", "--global", kv[0], kv[1])
+	}
+	s.write(a, "README.md", "changed\n")
+	s.write(root, "notes.md", "changed\n")
+	s.pit(root, "commit", "-am", "Signed")
+
+	// git then adds how the signature was verified to each commit it shows, but pit still reads it, and shows a pit commit as always
+	head := s.git(a, "-c", "log.showSignature=false", "rev-parse", "--short", "HEAD")
+	contains(t, s.pit(root, "log", "--oneline", "-1"), "Signed  [a "+head+", (pit root) ")
+	out := s.pit(root, "show", head)
+	contains(t, out, "    Signed\n\ndiff --git a/a/README.md b/a/README.md\n")
+	lacks(t, out, "ignature")
+	contains(t, s.pit(root, "push", "-n"), block("a", "main -> origin/main\n  "+head+" Signed\n\n"))
+	s.write(a, "README.md", "amended\n")
+	s.pit(root, "commit", "--amend", "-a", "--no-edit")
+	if got := s.git(a, "-c", "log.showSignature=false", "log", "-1", "--format=%B"); got != "Signed" {
+		t.Errorf("message after --amend --no-edit: %q", got)
+	}
+	// tag.gpgSign would have git ask for the message of a signed tag; pit's tags are lightweight
+	s.pit(root, "tag", "-r", "a", "v1.0.0")
+	if got := s.git(a, "cat-file", "-t", "v1.0.0"); got != "commit" {
+		t.Errorf("v1.0.0 is a %s", got)
+	}
+}
+
+func TestReftable(t *testing.T) {
+	s := newSandbox(t)
+	if _, err := s.exec(s.dir, "", nil, "git", "init", "-q", "--ref-format=reftable", "probe"); err != nil {
+		t.Skip("this git has no reftables")
+	}
+	s.git(s.dir, "config", "--global", "init.defaultRefFormat", "reftable")
+	root := s.standard()
+	a := s.path("forge/a")
+	s.git(a, "switch", "-q", "-c", "side")
+	s.write(a, "README.md", "side\n")
+	s.git(a, "commit", "-qam", "Side")
+	s.git(a, "switch", "-q", "main")
+	s.write(a, "README.md", "main\n")
+	s.git(a, "commit", "-qam", "Main")
+
+	// CHERRY_PICK_HEAD and REVERT_HEAD aren't files there
+	if _, err := s.exec(a, "", nil, "git", "cherry-pick", "side"); err == nil {
+		t.Fatal("cherry-pick didn't stop")
+	}
+	contains(t, s.pit(root, "status"), block("a", "main  ↑1  (cherry-picking)\n"))
+	s.write(a, "README.md", "resolved\n")
+	s.git(a, "add", "README.md")
+	contains(t, s.pitFails(root, "commit", "-m", "Not this"), "a: is in the middle of cherry-picking")
+	s.git(a, "cherry-pick", "--abort")
+	s.git(a, "revert", "--no-commit", "HEAD")
+	contains(t, s.pit(root, "status"), block("a", "main  ↑1  (reverting)\n"))
+}
+
+func TestOriginSpellings(t *testing.T) {
+	s := newSandbox(t)
+	s.remote("a", false)
+	s.remote("b", false)
+	root := s.root(true, ext{"a", "short:a.git", "a"}, ext{"b", "../remotes/b.git", "b"})
+	s.git(root, "config", "--global", "url."+fileURL(s.path("remotes"))+"/.insteadOf", "short:")
+	s.git(root, "config", "--global", "clone.defaultRemoteName", "upstream")
+
+	// however the URL is written, and whatever git calls the remote of a clone, a clone made by sync has the configured origin
+	s.pit(root, "sync")
+	contains(t, s.pit(root, "sync"), "all 2 externals already cloned")
+	contains(t, s.pit(root, "refreset", "-y"), "all 2 externals already like a fresh checkout")
+	s.git(s.path("forge/b"), "remote", "set-url", "origin", fileURL(s.path("remotes/b.git")))
+	contains(t, s.pit(root, "sync"), "all 2 externals already cloned")
+	s.git(s.path("forge/b"), "remote", "set-url", "origin", "short:a.git")
+	contains(t, s.pit(root, "sync"),
+		block("b", "pit: warning: origin is "+fileURL(s.path("remotes"))+"/a.git, but ../remotes/b.git is configured"))
+}
+
+func TestReorderedExternals(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	s.config(root, ext{"b", fileURL(s.path("remotes/b.git")), "nested/b"}, ext{"a", fileURL(s.path("remotes/a.git")), "a"})
+	if out := s.pit(root, "add", "-A"); out != "" { // .gitignore still lists them all
+		t.Errorf("add -A printed %q", out)
+	}
+	contains(t, s.pit(root, "sync"), "updated .gitignore")
+}
+
+func TestLogGroupsAlike(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	a, b := s.path("forge/a"), s.path("forge/nested/b")
+	now := time.Now().Unix()
+	commit := func(dir string, at int64) string {
+		t.Helper()
+		if out, err := s.exec(dir, "", []string{"GIT_COMMITTER_DATE=@" + strconv.FormatInt(at, 10) + " +0000"}, "git", "commit", "-q",
+			"--allow-empty", "-m", "WIP"); err != nil {
+			t.Fatalf("git commit: %v\n%s", err, out)
+		}
+		return s.git(dir, "rev-parse", "--short", "HEAD")
+	}
+	// a and b together, then a again with the same message
+	first, inB := commit(a, now+100), commit(b, now+100)
+	for i := int64(1); i <= 30; i++ {
+		commit(a, now+100+i)
+	}
+	last := commit(a, now+220)
+
+	// which commits belong together doesn't depend on how many are shown
+	if got := s.pit(root, "log", "--oneline", "-1"); !strings.HasSuffix(got, "  WIP  [a "+last+"]\n") {
+		t.Errorf("log -1 = %q, want a's last commit alone", got)
+	}
+	contains(t, s.pit(root, "log", "--oneline", "-n", "32"), "  WIP  [a "+first+", b "+inB+"]\n")
+	contains(t, s.pit(root, "show", "--stat", last), "commit a "+last+"\n")
+}
+
+func TestLatestTag(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	a := s.path("forge/a")
+	for _, tag := range []string{"v1.0.0", "v1.9.0", "v1.10.0-rc1", "v1.10.0"} {
+		s.git(a, "tag", tag)
+	}
+	// lightweight tags have no date, so of several on one commit, the highest version is the latest
+	contains(t, s.pit(root, "tag"), block("a", "v1.10.0\n"))
+	// an annotated one has, and git describe goes by that
+	s.git(a, "tag", "-a", "-m", "Out", "v1.3.0")
+	contains(t, s.pit(root, "tag"), block("a", "v1.3.0\n"))
+}
+
+func TestClosedOutput(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// as in pit each -- version | head -0: nobody reads what pit prints. Outside of Windows, that brings a SIGPIPE, which must not end pit
+	// on the spot, with its lock left behind
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	cmd := exec.Command(exe, "each", "--", "version")
+	cmd.Dir, cmd.Env, cmd.Stdout = root, s.env, w
+	err = cmd.Run()
+	w.Close()
+	if s.exists(root, ".pit/lock") {
+		t.Errorf("pit left its lock behind (%v)", err)
+	}
+}
+
+func TestEachPassesNoPager(t *testing.T) {
+	s := newSandbox(t)
+	root := s.standard()
+	s.git(root, "config", "--global", "alias.pager", "!echo pager=$GIT_PAGER")
+	// for each, --no-pager is git's: git pages there by itself
+	contains(t, s.pit(root, "each", "-r", "a", "--no-pager", "pager"), block("a", "pager=cat\n"))
+	contains(t, s.pit(root, "--no-pager", "each", "-r", "a", "pager"), block("a", "pager=\n"))
 }

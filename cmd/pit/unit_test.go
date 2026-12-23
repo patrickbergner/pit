@@ -1,7 +1,9 @@
 package main
 
 import (
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +40,24 @@ func TestParseArgs(t *testing.T) {
 		t.Errorf("diff parsed = %+v", p)
 	}
 
+	// bundles are taken apart where git's flags are known, so that pit's options in them count, up to one that may have a value
+	push := spec{bools: []string{"n|dry-run", "y|yes"}, values: []string{"m|message"}, passthrough: true, flags: "fuv"}
+	p, err = parseArgs("push", []string{"-nfy", "-vo", "-U5n", "-um", "msg", "-fmx", "--dry", "--mess=y", "--force"}, push)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"-f", "-v", "-o", "-U5n", "-u", "-f", "--force"}; !p.on("dry-run") || !p.on("yes") || !slices.Equal(p.opts, want) ||
+		!slices.Equal(p.vals["message"], []string{"msg", "x", "y"}) {
+		t.Errorf("push parsed = %+v", p)
+	}
+	if !slices.Equal(p.paths, nil) || !slices.Equal(p.named, nil) {
+		t.Errorf("push paths = %q, %q", p.paths, p.named)
+	}
+	p, err = parseArgs("log", []string{"a", "--", "b", "-c"}, diff)
+	if err != nil || !slices.Equal(p.paths, []string{"a", "b", "-c"}) || !slices.Equal(p.named, []string{"a"}) {
+		t.Errorf("log parsed = %+v, %v", p, err)
+	}
+
 	// gitArgs: positionals stay in order with the options
 	pull := spec{passthrough: true, gitArgs: true}
 	p, err = parseArgs("pull", []string{"-X", "theirs", "--rebase", "origin"}, pull)
@@ -46,11 +66,62 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
+func TestHasOpt(t *testing.T) {
+	for _, tc := range []struct {
+		opt  string
+		want bool
+	}{
+		{"--tags", true}, {"--tag", true}, {"--t", true}, {"--tags=x", true}, {"-t", true},
+		{"--tagsx", false}, {"--", false}, {"-", false}, {"-tx", false}, {"--no-tags", false}, {"tags", false},
+	} {
+		if got := hasOpt([]string{"--other", tc.opt}, "--tags", "-t"); got != tc.want {
+			t.Errorf("hasOpt(%q) = %v", tc.opt, got)
+		}
+	}
+}
+
+func TestForcing(t *testing.T) {
+	for _, tc := range []struct {
+		opts []string
+		want int
+	}{
+		{nil, noForce},
+		{[]string{"--atomic"}, noForce},
+		{[]string{"-f"}, forceAny},
+		{[]string{"--force"}, forceAny},
+		{[]string{"--force", "--no-force"}, noForce},
+		{[]string{"--force-with-lease"}, forceOwn},
+		{[]string{"--force-with-lease=main"}, forceOwn},
+		{[]string{"--force-with-lease=main:1a2b3c4"}, forceAny}, // git compares with that
+		{[]string{"--force-with-lease", "--no-force-with-lease"}, noForce},
+		{[]string{"--force-with-lease", "--force"}, forceAny},
+		{[]string{"--force-if-includes"}, noForce}, // nothing by itself, as in git
+	} {
+		if got := forcing(tc.opts); got != tc.want {
+			t.Errorf("forcing(%q) = %d, want %d", tc.opts, got, tc.want)
+		}
+	}
+}
+
+func TestPullSource(t *testing.T) {
+	for _, tc := range []struct{ args, want string }{
+		{"", ""}, {"--rebase", ""}, {"origin", "origin"}, {"--rebase origin main", "origin main"}, {"-X theirs", ""}, {"-Xtheirs", ""},
+		{"-X theirs origin", "origin"}, {"--strategy-option theirs", ""}, {"origin --strategy-option=theirs x", "origin x"}, {"-s ort -q", ""},
+		{"--depth 1", ""}, {"--", ""}, {"-q -- origin main", "origin main"},
+	} {
+		if got := strings.Join(pullSource(strings.Fields(tc.args)), " "); got != tc.want {
+			t.Errorf("pullSource(%s) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
 func TestNormalizeURL(t *testing.T) {
 	same := [][]string{
 		{"https://github.com/you/repo.git", "https://github.com/you/repo", "ssh://git@github.com/you/repo.git", "git@github.com:you/repo",
-			"HTTPS://GitHub.com/you/repo/"},
-		{"file:///C:/x/repo.git", "file:///c:/x/repo"},
+			"HTTPS://GitHub.com/you/repo/", "https://me:token@github.com:443/you/repo", "ssh://git@github.com:22/you/repo", "git@github.com:/you/repo"},
+		{"file:///C:/x/repo.git", "file:///c:/x/repo", "C:/x/repo.git", `C:\x\repo`, "C:/x/y/../repo"},
+		{"/srv/git/repo.git", "file:///srv/git/repo.git", "/srv/git/other/../repo/"},
+		{"//server/share/repo.git", `\\server\share\repo.git`, "file://server/share/repo.git"},
 	}
 	for _, group := range same {
 		for _, u := range group {
@@ -59,8 +130,31 @@ func TestNormalizeURL(t *testing.T) {
 			}
 		}
 	}
-	if normalizeURL("https://github.com/you/repo") == normalizeURL("https://github.com/you/other") {
-		t.Error("different repos compare equal")
+	for _, u := range []string{"https://github.com/you/other", "https://github.com:8443/you/repo", "ssh://git@github.com:443/you/repo",
+		"https://github.com/you", "file:///github.com/you/other"} {
+		if normalizeURL("https://github.com/you/repo") == normalizeURL(u) {
+			t.Errorf("https://github.com/you/repo and %s compare equal", u)
+		}
+	}
+}
+
+func TestSameURL(t *testing.T) {
+	root, _ := filepath.Abs("root")
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		// a relative path starts at the root, where pit clones; git makes it absolute
+		{"../remotes/a.git", filepath.Join(root, "..", "remotes", "a.git"), true},
+		{"../remotes/a.git", root + "/../remotes/a.git", true},
+		{"../remotes/a.git", "../remotes/b.git", false},
+		{"remotes/a.git", "../remotes/a.git", false},
+		{"git@github.com:you/a.git", "https://github.com/you/a", true},
+		{"git@github.com:you/a.git", "github.com/you/a.git", false}, // the latter is a path
+	} {
+		if got := sameURL(root, tc.a, tc.b); got != tc.want {
+			t.Errorf("sameURL(%s, %s) = %v", tc.a, tc.b, got)
+		}
 	}
 }
 
@@ -99,6 +193,15 @@ func TestGroupLog(t *testing.T) {
 	if want := []string{"b bW", "a aW, b bW"}; !slices.Equal(got, want) {
 		t.Errorf("groups = %q, want %q", got, want)
 	}
+	// a clock that was wrong: a's log has a later commit below an earlier one, too far from b's to be made together with it
+	skewed := []logCommit{commit(b, 100, "S"), commit(a, 90, "T"), commit(a, 5000, "S")}
+	got = nil
+	for _, e := range groupLog(skewed, 10, []*workspace.Repo{a, b, c}) {
+		got = append(got, e.repoList())
+	}
+	if want := []string{"b bS", "a aT", "a aS"}; !slices.Equal(got, want) {
+		t.Errorf("groups = %q, want %q", got, want)
+	}
 	// within an entry, repos follow the workspace order, not the merge order
 	if got := groupLog(merged, 1, []*workspace.Repo{c, b, a})[0].repoList(); got != "c cX, a aX" {
 		t.Errorf("entry in workspace order c, b, a = %q", got)
@@ -127,16 +230,17 @@ func TestPushArgs(t *testing.T) {
 		step pushStep
 		want []string
 	}{
-		{pushStep{branch: "main", dest: "origin/main"}, []string{"push", "--force-with-lease"}},
-		{pushStep{branch: "x", dest: "origin/x", setUp: true}, []string{"push", "-u", "origin", "x", "--force-with-lease"}},
+		// by full names, as a tag may be called the same
+		{pushStep{branch: "x", dest: "origin/x", setUp: true, remote: "origin", ref: "refs/heads/x"},
+			[]string{"push", "-u", "origin", "refs/heads/x:refs/heads/x", "--force-with-lease"}},
 		// the branch to its upstream branch by name, not as push.default would have it
-		{pushStep{branch: "main", dest: "up/master", remote: "up", mergeRef: "refs/heads/master"},
+		{pushStep{branch: "main", dest: "up/master", remote: "up", ref: "refs/heads/master"},
 			[]string{"push", "up", "refs/heads/main:refs/heads/master", "--force-with-lease"}},
 		// with tags: one atomic push, the branch to its upstream branch by name
-		{pushStep{branch: "main", dest: "up/master", remote: "up", mergeRef: "refs/heads/master", tags: []string{"v1"}},
+		{pushStep{branch: "main", dest: "up/master", remote: "up", ref: "refs/heads/master", tags: []string{"v1"}},
 			[]string{"push", "--atomic", "up", "refs/heads/main:refs/heads/master", "refs/tags/v1", "--force-with-lease"}},
-		{pushStep{branch: "x", dest: "origin/x", setUp: true, remote: "origin", tags: []string{"v1"}},
-			[]string{"push", "--atomic", "-u", "origin", "x", "refs/tags/v1", "--force-with-lease"}},
+		{pushStep{branch: "x", dest: "origin/x", setUp: true, remote: "origin", ref: "refs/heads/x", tags: []string{"v1"}},
+			[]string{"push", "--atomic", "-u", "origin", "refs/heads/x:refs/heads/x", "refs/tags/v1", "--force-with-lease"}},
 		// only tags
 		{pushStep{branch: "main", remote: "origin", tags: []string{"v1", "v2"}}, []string{"push", "origin", "refs/tags/v1", "refs/tags/v2", "--force-with-lease"}},
 	} {
@@ -150,6 +254,15 @@ func TestPushArgs(t *testing.T) {
 	}
 	st = pushStep{branch: "main", remote: "origin", tags: []string{"v1", "v2"}}
 	if got := st.what(); got != "tags v1, v2 -> origin" {
+		t.Errorf("what = %q", got)
+	}
+	// a forced push tells what the remote loses
+	st = pushStep{branch: "main", dest: "origin/main", commits: []string{"a x"}, drops: []string{"b y", "c z"}}
+	if got := st.what(); got != "main -> origin/main, 1 commit, drops 2 commits there" {
+		t.Errorf("what = %q", got)
+	}
+	st.commits = nil
+	if got := st.what(); got != "main -> origin/main, drops 2 commits there" {
 		t.Errorf("what = %q", got)
 	}
 }

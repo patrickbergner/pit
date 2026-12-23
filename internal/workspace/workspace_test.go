@@ -3,6 +3,7 @@ package workspace
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -135,7 +136,7 @@ func TestRoute(t *testing.T) {
 		}
 		var parts []string
 		for _, tg := range targets {
-			parts = append(parts, tg.Repo.Name+"="+strings.Join(tg.Pathspecs, ","))
+			parts = append(parts, tg.Repo.Name+"="+strings.Join(tg.Args(), ","))
 		}
 		return strings.Join(parts, " ")
 	}
@@ -156,6 +157,56 @@ func TestRoute(t *testing.T) {
 		}
 	}
 
+	for _, tc := range []struct{ cwd, path, want string }{
+		// an empty path, as from a variable that isn't set, is no path, not the current directory
+		{"", "", "error: an empty path is no path"},
+		// patterns reach into the externals below, as if all repos were one
+		{"", "*.go", "a=*.go b=*.go .=*.go"},
+		{"", "l*", "b=* .=l*"},
+		{"", "a/*.go", "a=*.go"},
+		{"", "docs/*", ".=docs/*"},
+		{"lib", "b/*.go", "b=*.go"},
+		{"lib/b/src", "../*.go", "b=*.go"},
+		{"", "lib/c/*", "error: lib/c/*: c is not cloned yet"},
+		// exclusions leave files out of everything, or of the other paths, in the repos that have them
+		{"", ":!*.md", "a=.,:(exclude)*.md b=.,:(exclude)*.md .=.,:(exclude)*.md"},
+		{"a", ":^x.txt", "a=.,:(exclude)x.txt b=. .=."},
+		{"", ":(exclude)lib", "a=. .=.,:(exclude)lib"},
+		{"", ":!a/x.txt", "a=.,:(exclude)x.txt b=. .=."},
+		{"", ":!:a", "b=. .=.,"},
+		// git's other pathspec magic
+		{"", ":/", "error: :/: of git's pathspec magic, pit knows only \":!<path>\""},
+		{"", ":!/x", "error: :!/x: of git's pathspec magic"},
+		{"", ":(icase)readme.md", "error: :(icase)readme.md: of git's pathspec magic"},
+		{"", "./:x", ".=./:x"},
+	} {
+		if got := route(tc.cwd, tc.path); !strings.HasPrefix(got+",", tc.want) {
+			t.Errorf("cwd %q: Route(%q) = %q, want %q", tc.cwd, tc.path, got, tc.want)
+		}
+	}
+	if got := route("", "a", "lib/b/x", ":!a/*.md", ":!lib"); got != "a=.,:(exclude)*.md" {
+		t.Errorf("Route with exclusions = %q", got)
+	}
+	if got := route("", "a", ":!a"); got != "error: the paths leave out everything they cover" {
+		t.Errorf("Route with nothing left = %q", got)
+	}
+	// a file whose name has wildcards is itself
+	must(t, os.WriteFile(filepath.Join(root, "[x].go"), nil, 0o644))
+	if got := route("", "[x].go"); got != ".=[x].go" {
+		t.Errorf("Route([x].go) = %q", got)
+	}
+	if runtime.GOOS == "windows" {
+		// from the top of the drive, not of the current directory; a drive letter in another case is the same
+		for _, p := range []string{"/", `\`, "/x"} {
+			if got := route("", p); got != "error: "+p+": outside "+root {
+				t.Errorf("Route(%s) = %q", p, got)
+			}
+		}
+		if got := route("", strings.ToLower(root[:1])+root[1:]+`\a\x`); got != "a=x" {
+			t.Errorf("Route with a lower-case drive = %q", got)
+		}
+	}
+
 	// without a root repo, a path outside every external is an error, but a directory holding externals is fine
 	root = fixture(t, false)
 	w, err := Open(root)
@@ -167,6 +218,36 @@ func TestRoute(t *testing.T) {
 	must(t, err)
 	if len(targets) != 1 || targets[0].Repo.Name != "b" {
 		t.Errorf("Route(lib) = %+v", targets)
+	}
+}
+
+func TestWithin(t *testing.T) {
+	for _, tc := range []struct{ pattern, dir, want string }{
+		{"*", "a", "*"},
+		{"*.go", "a/b", "*.go"},
+		{"a/*.go", "a", "*.go"},
+		{"b/*.go", "a", ""},
+		{"a*", "a", "*"},
+		{"a*/x", "a", "*/x x"},
+		{"*/x", "a", "*/x x"},
+		{"**/x", "a/b", "**/x x"},
+		{"a?b/x", "a/b", "x"}, // "?" matches a "/", as in git
+		{"?", "a", ""},
+		{"[ab]/x", "a", "x"},
+		{"[!ab]/x", "a", ""},
+		{"[^b-z]/x", "a", "x"},
+		{"[]a]/x", "a", "x"},
+		{"[[:alpha:]]/x", "a", "x"},
+		{"[[:digit:]]/x", "a", ""},
+		{"[a/x", "a", ""}, // no bracket expression
+		{`\*/x`, "*", "x"},
+		{`\*/x`, "a", ""},
+		{"a", "a", ""}, // a file of that name isn't in the directory
+		{"a/", "a", ""},
+	} {
+		if got := strings.Join(within(tc.pattern, tc.dir), " "); got != tc.want {
+			t.Errorf("within(%q, %q) = %q, want %q", tc.pattern, tc.dir, got, tc.want)
+		}
 	}
 }
 
@@ -220,10 +301,13 @@ func TestIgnoreBlock(t *testing.T) {
 	if got, want := UpdateIgnoreBlock(cut, []string{"/.pit/", "/x/"}), "*.log\n"+IgnoreBegin+"\n/.pit/\n/x/\n"+IgnoreEnd+"\ntmp/\n\nbuild/\n"; got != want {
 		t.Errorf("without end marker:\n%q\nwant\n%q", got, want)
 	}
-	// lines someone put into the block stay too, after it
-	edited := IgnoreBegin + "\n/a/\nmine/\n" + IgnoreEnd + "\nlast\n"
+	// lines someone put into the block stay too, after it, and the entries below them are still the block's
+	edited := IgnoreBegin + "\n/a/\nmine/\n/b/\n" + IgnoreEnd + "\nlast\n"
 	if got, want := UpdateIgnoreBlock(edited, []string{"/a/"}), IgnoreBegin+"\n/a/\n"+IgnoreEnd+"\nmine/\nlast\n"; got != want {
 		t.Errorf("edited block:\n%q\nwant\n%q", got, want)
+	}
+	if got, found := ParseIgnoreBlock(edited); !found || !slices.Equal(got, []string{"/a/", "/b/"}) {
+		t.Errorf("ParseIgnoreBlock of an edited block = %v, %v", got, found)
 	}
 
 	// CRLF files stay CRLF
@@ -252,6 +336,15 @@ func TestIgnoreBlock(t *testing.T) {
 	must(t, os.WriteFile(rb.File, []byte(UpdateIgnoreBlock("", entries)), 0o644))
 	if !rb.UpToDate() {
 		t.Error("UpToDate after writing the block")
+	}
+	// the order of the entries, which follows the config, doesn't matter to git
+	must(t, os.WriteFile(rb.File, []byte(UpdateIgnoreBlock("", []string{"/lib/c/", "/a/", "/.pit/", "/lib/b/"})), 0o644))
+	if !rb.UpToDate() {
+		t.Error("UpToDate with the entries in another order")
+	}
+	must(t, os.WriteFile(rb.File, []byte(UpdateIgnoreBlock("", append(slices.Clone(entries), "/old/"))), 0o644))
+	if rb.UpToDate() {
+		t.Error("UpToDate with an entry too many")
 	}
 	// the externals without externals inside them have empty blocks, which are up to date without a file
 	blocks := w.IgnoreBlocks()
@@ -340,6 +433,39 @@ func TestCommonDir(t *testing.T) {
 	}
 }
 
+// Externals that are worktrees of one repository share its info/exclude: the block in there is for all of them.
+func TestWorktrees(t *testing.T) {
+	root := t.TempDir()
+	cfg := `{"externals": {"wt": {"url": "u", "path": "wt"}, "main": {"url": "u", "path": "main"}, "p": {"url": "u", "path": "main/x/p"},
+		"other": {"url": "u", "path": "other"}}}`
+	must(t, os.WriteFile(filepath.Join(root, "pit-externals.json"), []byte(cfg), 0o644))
+	for _, d := range []string{"main/.git/worktrees/wt", "main/x/p/.git", "other/.git", "wt"} {
+		must(t, os.MkdirAll(filepath.Join(root, filepath.FromSlash(d)), 0o755))
+	}
+	gitDir := filepath.Join(root, "main", ".git", "worktrees", "wt")
+	must(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(root, "wt", ".git"), []byte("gitdir: "+filepath.ToSlash(gitDir)+"\n"), 0o644))
+	w, err := Open(root)
+	must(t, err)
+	wt, main, p, other := w.Externals[0], w.Externals[1], w.Externals[2], w.Externals[3]
+	if got := names(w.Worktrees(main)); !slices.Equal(got, []string{"wt", "main"}) || !slices.Equal(names(w.Worktrees(wt)), got) {
+		t.Errorf("Worktrees of main and wt = %v, %v", got, names(w.Worktrees(wt)))
+	}
+	if got := names(w.Worktrees(other)); !slices.Equal(got, []string{"other"}) {
+		t.Errorf("Worktrees of other = %v", got)
+	}
+	for _, r := range []*Repo{wt, main} {
+		b := w.IgnoreBlock(r)
+		if b.File != filepath.Join(root, "main", ".git", "info", "exclude") || !slices.Equal(b.Entries, []string{"/x/p/"}) ||
+			!slices.Equal(b.Paths, []string{"x/p"}) {
+			t.Errorf("block of %s = %+v", r.Name, b)
+		}
+	}
+	if b := w.IgnoreBlock(p); len(b.Entries) != 0 {
+		t.Errorf("block of p = %+v", b)
+	}
+}
+
 func TestParseStatus(t *testing.T) {
 	out := strings.Join([]string{
 		"# branch.oid 1234",
@@ -350,6 +476,7 @@ func TestParseStatus(t *testing.T) {
 		"1 A. N... 000000 100644 100644 0000 cccc new.txt",
 		"2 R. N... 100644 100644 100644 dddd dddd R100 renamed.txt", "old.txt",
 		"u UU N... 100644 100644 100644 100644 e f g conflict.txt",
+		"1 .M S.MU 160000 160000 160000 aaaa aaaa sub",
 		"? untracked.txt",
 		"",
 	}, "\x00")
@@ -357,8 +484,8 @@ func TestParseStatus(t *testing.T) {
 	if s.Branch != "main" || s.Upstream != "origin/main" || s.Ahead != 2 || s.Behind != 1 || s.UpstreamGone || s.Detached {
 		t.Errorf("branch info = %+v", s)
 	}
-	want := []Entry{{" M", "file with spaces.txt", ""}, {"A ", "new.txt", ""}, {"R ", "renamed.txt", "old.txt"}, {"UU", "conflict.txt", ""},
-		{"??", "untracked.txt", ""}}
+	want := []Entry{{" M", "file with spaces.txt", "", ""}, {"A ", "new.txt", "", ""}, {"R ", "renamed.txt", "old.txt", ""},
+		{"UU", "conflict.txt", "", ""}, {" M", "sub", "", "S.MU"}, {"??", "untracked.txt", "", ""}}
 	if !slices.Equal(s.Entries, want) {
 		t.Errorf("entries = %q", s.Entries)
 	}
@@ -369,6 +496,12 @@ func TestParseStatus(t *testing.T) {
 	s = parseStatus("# branch.oid 1234\x00# branch.head (detached)\x00? x\x00")
 	if !s.Detached || s.Staged() || s.TrackedChanges() {
 		t.Errorf("detached, untracked only: %+v", s)
+	}
+	// changes to the files of a submodule are none of the repo's; another commit checked out there is
+	for state, want := range map[string]bool{".M S.M.": false, ".M S..U": false, ".M SC..": true, ".M SCMU": true, "M. S...": true, "MM S.M.": true} {
+		if got := parseStatus("1 " + state + " 160000 160000 160000 aaaa aaaa sub\x00").TrackedChanges(); got != want {
+			t.Errorf("TrackedChanges with a submodule %q = %v, want %v", state, got, want)
+		}
 	}
 	s = parseStatus("# branch.oid 1234\x00# branch.head topic\x00# branch.upstream origin/topic\x00")
 	if !s.UpstreamGone {

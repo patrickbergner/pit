@@ -28,9 +28,14 @@ type Entry struct {
 	XY   string // two status letters, ' ' for unmodified; "??" for untracked
 	Path string // relative to the repo
 	Orig string // source of a rename or copy
+	Sub  string // the state of a submodule as git gives it, such as "S.M." with files changed in there; "" for anything else
 }
 
 func (e Entry) Untracked() bool { return e.XY == "??" }
+
+// Inside reports a submodule in which files changed while it has the commit checked out that the repo has recorded. Those files are the
+// submodule's: the repo itself has nothing to commit or stash.
+func (e Entry) Inside() bool { return e.Sub != "" && e.Sub[1] != 'C' && e.XY[0] == ' ' }
 
 // Conflicted reports an unmerged path.
 func (e Entry) Conflicted() bool {
@@ -54,7 +59,7 @@ func (s *Status) Staged() bool {
 // TrackedChanges reports whether anything is staged or modified in tracked files, i.e. what `git commit -a` would commit.
 func (s *Status) TrackedChanges() bool {
 	for _, e := range s.Entries {
-		if !e.Untracked() {
+		if !e.Untracked() && !e.Inside() {
 			return true
 		}
 	}
@@ -84,7 +89,7 @@ func ReadStatus(r *Repo, pathspecs []string) (*Status, error) {
 		return nil, err
 	}
 	s := parseStatus(string(out))
-	s.Operation = operation(r.GitDir())
+	s.Operation = operation(r)
 	return s, nil
 }
 
@@ -119,11 +124,11 @@ func parseStatus(out string) *Status {
 			}
 		case '1':
 			if f := strings.SplitN(rec, " ", 9); len(f) == 9 {
-				s.Entries = append(s.Entries, Entry{XY: xy(f[1]), Path: f[8]})
+				s.Entries = append(s.Entries, Entry{XY: xy(f[1]), Path: f[8], Sub: sub(f[2])})
 			}
 		case '2':
 			if f := strings.SplitN(rec, " ", 10); len(f) == 10 {
-				e := Entry{XY: xy(f[1]), Path: f[9]}
+				e := Entry{XY: xy(f[1]), Path: f[9], Sub: sub(f[2])}
 				if i+1 < len(recs) {
 					i++
 					e.Orig = recs[i]
@@ -132,7 +137,7 @@ func parseStatus(out string) *Status {
 			}
 		case 'u':
 			if f := strings.SplitN(rec, " ", 11); len(f) == 11 {
-				s.Entries = append(s.Entries, Entry{XY: f[1], Path: f[10]})
+				s.Entries = append(s.Entries, Entry{XY: f[1], Path: f[10], Sub: sub(f[2])})
 			}
 		case '?':
 			s.Entries = append(s.Entries, Entry{XY: "??", Path: strings.TrimPrefix(rec, "? ")})
@@ -144,20 +149,35 @@ func parseStatus(out string) *Status {
 
 func xy(v string) string { return strings.ReplaceAll(v, ".", " ") }
 
-// operation names what is in progress in a git directory.
-func operation(gitDir string) string {
+// sub returns the state of a submodule, "S<c><m><u>", and "" for "N...", which is no submodule.
+func sub(v string) string {
+	if len(v) != 4 || v[0] != 'S' {
+		return ""
+	}
+	return v
+}
+
+// operation names what is in progress in the repo.
+func operation(r *Repo) string {
+	gitDir := r.GitDir()
 	exists := func(name string) bool {
 		_, err := os.Stat(filepath.Join(gitDir, name))
 		return err == nil
+	}
+	// CHERRY_PICK_HEAD and REVERT_HEAD are refs, and no files in a repo that keeps its refs in reftables. MERGE_HEAD always is a file.
+	_, err := os.Stat(filepath.Join(r.CommonDir(), "reftable"))
+	reftable := err == nil
+	ref := func(name string) bool {
+		return exists(name) || reftable && git.OK(r.Dir, "rev-parse", "-q", "--verify", name)
 	}
 	switch {
 	case exists("rebase-merge"), exists("rebase-apply"):
 		return "rebasing"
 	case exists("MERGE_HEAD"):
 		return "merging"
-	case exists("CHERRY_PICK_HEAD"):
+	case ref("CHERRY_PICK_HEAD"):
 		return "cherry-picking"
-	case exists("REVERT_HEAD"):
+	case ref("REVERT_HEAD"):
 		return "reverting"
 	case exists("BISECT_LOG"):
 		return "bisecting"

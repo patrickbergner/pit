@@ -55,7 +55,8 @@ Commands:
   commit [-a] [-m <msg>] [<path>...]
                               Commit in every repo with the same message;
                               with paths, just those
-  commit --continue | --abort Finish or forget an interrupted pit commit
+  commit --continue [-n] | --abort
+                              Finish or forget an interrupted pit commit
   commit --amend              Amend the last pit commit
   revert <commit>             Revert the pit commit that <commit> is part
                               of, as one new pit commit
@@ -70,14 +71,18 @@ Commands:
                               The files the commit changed, or that differ
                               between it and the revision (e.g. HEAD)
   fetch | pull                pull skips externals that aren't on their
-                              reference branch (the configured "branch")
+                              reference branch (the configured "branch"),
+                              and doesn't pull what would overwrite the
+                              clone of an external inside
   push [-n] [-i | -y]         Show what each repo would push, ask repo by
                               repo, then push. Asking is on unless
                               "settings": {"confirmPush": false}; -y skips
                               it, -i forces it. A repo that diverged from
                               its upstream is skipped when asking; without
                               asking, it stops the whole push. New tags on
-                              the pushed branch go along.
+                              the pushed branch go along. --force-with-lease
+                              drops only commits you had yourself, --force
+                              any; the plan lists them.
   refreset [-n | -y]          Make the externals' clones fresh checkouts of
                               their reference branch as origin has it:
                               ends merges and rebases, discards changes
@@ -86,7 +91,8 @@ Commands:
                               Shows what is lost and asks first.
   tag                         Latest tag and commits since, per repo
   tag -r <repo> <name>        Tag HEAD of the selected repos
-  pushtag -r <repo> <name>    Tag, then push as pit push does
+  pushtag -r <repo> <name>    Tag, then push as pit push does, unless
+                              something would keep a repo from being pushed
   each [--] <git args>        Run any git command in each repo
   completion bash | powershell
                               Print the shell's completion script; load it
@@ -98,9 +104,11 @@ Commands:
 Every command covers all repos, wherever you run it; -r <repo>,
 -g <group> or paths narrow it. Groups are assigned per external in the
 config: "groups": ["work", "go"]. -g 'work,!go' selects the externals in
-work but not in go; repeated -g add up. Options pit doesn't know are
-passed on to git. In a terminal, diff, grep, log and show page their
-output with git's pager; --no-pager turns that off.
+work but not in go; repeated -g add up. A directory covers the externals
+below it, a pattern like '*.go' matches in all repos below, and ':!<path>'
+leaves files out. Options pit doesn't know are passed on to git. In a
+terminal, diff, grep, log, show, graph and changes page their output with
+git's pager; --no-pager turns that off.
 
 Where git runs in the background (fetch, status --fetch), neither git nor
 ssh can ask for credentials or a key's passphrase, so it fails at once. In

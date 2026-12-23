@@ -113,6 +113,10 @@ func Askpass(args []string) bool {
 	return true
 }
 
+// readArgs keep config that adds to git's output out of what pit reads itself: log.showSignature puts the verification of a commit's
+// signature among the fields of a log.
+var readArgs = []string{"-c", "log.showSignature=false"}
+
 // Every git process pit runs belongs to abortCtx, which Abort cancels.
 var abortCtx, abortRuns = context.WithCancel(context.Background())
 
@@ -134,8 +138,10 @@ func command(dir string, env []string, args []string, shown bool) (*exec.Cmd, er
 		return nil, err
 	}
 	if shown {
-		args = append(append([]string(nil), colorArgs...), args...)
+		args = slices.Concat(colorArgs, args)
 		env = append(slices.Clone(env), pagerEnv...)
+	} else {
+		args = slices.Concat(readArgs, args)
 	}
 	cmd := exec.CommandContext(abortCtx, bin, args...)
 	cmd.Cancel = func() error { return killTree(cmd.Process) }
@@ -186,9 +192,13 @@ func run(cmd *exec.Cmd) error {
 }
 
 // Raw runs git in dir with stdin (may be nil) and returns its stdout. git can't ask for anything (see noPrompts); that goes for all the
-// runners that capture stderr: Raw, Output, Input, OK and Combined.
+// runners that capture stderr: Raw, Output, Input, English, OK and Combined.
 func Raw(dir string, stdin io.Reader, args ...string) ([]byte, error) {
-	cmd, err := command(dir, noPrompts(), args, false)
+	return raw(dir, noPrompts(), stdin, args)
+}
+
+func raw(dir string, env []string, stdin io.Reader, args []string) ([]byte, error) {
+	cmd, err := command(dir, env, args, false)
 	if err != nil {
 		return nil, &Error{args, "", err}
 	}
@@ -224,6 +234,13 @@ func Output(dir string, args ...string) (string, error) {
 // Input is Output with the given stdin.
 func Input(dir, stdin string, args ...string) (string, error) {
 	out, err := Raw(dir, strings.NewReader(stdin), args...)
+	return strings.TrimRight(string(out), "\n"), err
+}
+
+// English is Output for commands whose messages pit reads, not just shows: git says them in English, whatever language it speaks to the
+// user.
+func English(dir string, args ...string) (string, error) {
+	out, err := raw(dir, append(slices.Clone(noPrompts()), "LC_ALL=C"), nil, args)
 	return strings.TrimRight(string(out), "\n"), err
 }
 

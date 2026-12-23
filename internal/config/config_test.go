@@ -107,6 +107,15 @@ func TestParseRejects(t *testing.T) {
 		{`{"externals": {"x": {"url": "u", "path": "x/"}}}`, "end with"},
 		{`{"externals": {"x": {"url": "u", "path": "a/.git/x"}}}`, ".git"},
 		{`{"externals": {"x": {"url": "u", "path": ".pit/x"}}}`, ".pit"},
+		// other names that lead into .git or .pit on some file system
+		{`{"externals": {"x": {"url": "u", "path": "a/.GIT/x"}}}`, ".git"},
+		{`{"externals": {"x": {"url": "u", "path": "GIT~1/hooks"}}}`, ".git"},
+		{`{"externals": {"x": {"url": "u", "path": ".git./hooks"}}}`, ".git"},
+		{`{"externals": {"x": {"url": "u", "path": ".git . /hooks"}}}`, ".git"},
+		{`{"externals": {"x": {"url": "u", "path": ".git::$INDEX_ALLOCATION/hooks"}}}`, ".git"},
+		{`{"externals": {"x": {"url": "u", "path": ".g\u200cit/hooks"}}}`, ".git"},
+		{`{"externals": {"x": {"url": "u", "path": ".Pit./x"}}}`, ".pit"},
+		{`{"externals": {"x": {"url": "u", "path": "a/.. /x"}}}`, "'..'"},
 		{`{"externals": {"x": {"url": "u", "path": "Lib"}, "y": {"url": "u", "path": "lib"}}}`, "same path"},
 	} {
 		_, err := Parse([]byte(tc.json))
@@ -144,6 +153,14 @@ func TestParseAllowsNesting(t *testing.T) {
 	// an external may lie inside another one, listed before or after it
 	if _, err := Parse([]byte(`{"externals": {"y": {"url": "u", "path": "lib/sub/y"}, "x": {"url": "u", "path": "lib"}}}`)); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestParseAllowsNamesLikeGit(t *testing.T) {
+	for _, path := range []string{".github", "git", "x.git", ".git-hooks", "git~x", "a.b/c d", "v1.0"} {
+		if _, err := Parse([]byte(`{"externals": {"x": {"url": "u", "path": "` + path + `"}}}`)); err != nil {
+			t.Error(err)
+		}
 	}
 }
 

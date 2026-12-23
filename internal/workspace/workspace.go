@@ -94,8 +94,9 @@ type Workspace struct {
 	Root      string // absolute
 	Cwd       string // absolute; where pit was started
 	Config    *config.Config
-	Externals []*Repo // in config order
-	RootRepo  *Repo   // nil if the root isn't a git repo
+	Externals []*Repo           // in config order
+	RootRepo  *Repo             // nil if the root isn't a git repo
+	worktrees map[*Repo][]*Repo // see Worktrees; nil if no repo is a linked worktree
 }
 
 // ErrNoRoot is returned when no pit-externals.json is found.
@@ -137,7 +138,45 @@ func Open(cwd string) (*Workspace, error) {
 	if isRepo(root) {
 		w.RootRepo = &Repo{Name: RootName, Dir: root}
 	}
+	w.findWorktrees()
 	return w, nil
+}
+
+// findWorktrees finds the repos of the workspace that are worktrees of one repository.
+func (w *Workspace) findWorktrees() {
+	linked := func(r *Repo) bool { // a linked worktree has a .git file
+		fi, err := os.Stat(filepath.Join(r.Dir, ".git"))
+		return err == nil && !fi.IsDir()
+	}
+	if !slices.ContainsFunc(w.All(), linked) {
+		return
+	}
+	byDir := map[string][]*Repo{}
+	for _, r := range w.Cloned() {
+		dir := r.CommonDir()
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = real
+		}
+		if foldCase {
+			dir = strings.ToLower(dir)
+		}
+		byDir[dir] = append(byDir[dir], r)
+	}
+	w.worktrees = map[*Repo][]*Repo{}
+	for _, repos := range byDir {
+		for _, r := range repos {
+			w.worktrees[r] = repos
+		}
+	}
+}
+
+// Worktrees returns the repos that are worktrees of the same repository as r, r included, in workspace order. They share its refs, its
+// configuration and its info/exclude.
+func (w *Workspace) Worktrees(r *Repo) []*Repo {
+	if repos, ok := w.worktrees[r]; ok {
+		return repos
+	}
+	return []*Repo{r}
 }
 
 // EnclosingRepo returns the directory of the git repo that the root lies inside without being one itself; "" if there is none. pit doesn't
@@ -325,49 +364,107 @@ func (w *Workspace) ordered(set map[*Repo]bool) []*Repo {
 type Target struct {
 	Repo      *Repo
 	Pathspecs []string
-	// Shared are the pathspecs that are directories with externals below. The repo needn't have anything of its own in them, and git
-	// commands that insist on a pathspec matching something fail for such a directory.
+	// Shared are the pathspecs of paths that reach into several repos: a directory with externals below, or a pattern. The repo needn't
+	// have anything of its own in them, and git commands that insist on a pathspec matching something fail for them then.
 	Shared []string
+	// Except are pathspecs that take files out of Pathspecs again, as ":(exclude)*.md" does.
+	Except []string
 }
 
+// Args returns the pathspecs as git takes them after a "--"; none for the whole repo.
+func (t Target) Args() []string { return slices.Concat(t.Pathspecs, t.Except) }
+
 // Route maps paths given on the command line (relative to the current directory) to the repos owning them. A path belongs to the external
-// whose path is its longest prefix, the innermost one if externals are nested, otherwise to the root repo. A directory also covers every external below it, so "pit add ." at the root
-// stages in all repos.
+// whose path is its longest prefix, the innermost one if externals are nested, otherwise to the root repo. A directory also covers every
+// external below it, so "pit add ." at the root stages in all repos. Patterns work as if all repos were one: "*.go" at the root covers the
+// files with that ending in all repos. ":!<path>", also with a pattern, leaves files out: of the other paths or, without any, of everything.
 func (w *Workspace) Route(paths []string) ([]Target, error) {
-	specs, shared := map[*Repo][]string{}, map[*Repo][]string{}
+	specs, shared, except := map[*Repo][]string{}, map[*Repo][]string{}, map[*Repo][]string{}
+	out := map[*Repo]bool{} // left out altogether
+	everything := true
 	for _, p := range paths {
-		l, err := w.Locate(p)
+		path, excludes, err := Exclusion(p)
 		if err != nil {
 			return nil, err
 		}
-		if l.Owner != nil {
-			if !l.Owner.Cloned() {
-				return nil, fmt.Errorf("%s: %s is not cloned yet; run pit sync", p, l.Owner.Name)
-			}
-			specs[l.Owner] = append(specs[l.Owner], l.Spec)
+		pattern := w.IsPattern(path)
+		owner, reached, err := w.reach(path, pattern)
+		if err != nil {
+			return nil, err
 		}
-		below := false
-		for _, r := range l.Below {
-			if r.Cloned() {
-				specs[r] = append(specs[r], ".")
-				below = true
+		if excludes {
+			for _, t := range reached {
+				for _, spec := range t.Pathspecs {
+					out[t.Repo] = out[t.Repo] || Whole(spec)
+					except[t.Repo] = append(except[t.Repo], ":(exclude)"+spec)
+				}
 			}
+			continue
 		}
-		switch {
-		case l.Owner != nil && below:
-			shared[l.Owner] = append(shared[l.Owner], l.Spec)
-		case l.Owner == nil && !below:
+		everything = false
+		if owner != nil && !owner.Cloned() {
+			return nil, fmt.Errorf("%s: %s is not cloned yet; run pit sync", p, owner.Name)
+		}
+		reached = slices.DeleteFunc(reached, func(t Target) bool { return !t.Repo.Cloned() })
+		if len(reached) == 0 {
 			return nil, fmt.Errorf("%s: not inside any repo of %s", p, w.Root)
+		}
+		for _, t := range reached {
+			specs[t.Repo] = append(specs[t.Repo], t.Pathspecs...)
+			if pattern || t.Repo == owner && len(reached) > 1 {
+				shared[t.Repo] = append(shared[t.Repo], t.Pathspecs...)
+			}
 		}
 	}
 	var targets []Target
-	for _, r := range w.All() {
-		if s, ok := specs[r]; ok {
-			targets = append(targets, Target{r, s, shared[r]})
+	for _, r := range w.Cloned() {
+		s := specs[r]
+		if everything {
+			s = []string{"."}
 		}
+		if len(s) > 0 && !out[r] {
+			targets = append(targets, Target{r, s, shared[r], except[r]})
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("the paths leave out everything they cover")
 	}
 	return targets, nil
 }
+
+// reach returns the repos that a path given on the command line reaches into, or the matches of a pattern may lie in, each with the
+// pathspecs for it there: the repo owning it and the externals below. Those needn't be cloned.
+func (w *Workspace) reach(p string, pattern bool) (owner *Repo, reached []Target, err error) {
+	l, err := w.Locate(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	if l.Owner != nil {
+		reached = append(reached, Target{Repo: l.Owner, Pathspecs: []string{l.Spec}})
+	}
+	if !pattern {
+		for _, r := range l.Below {
+			reached = append(reached, Target{Repo: r, Pathspecs: []string{"."}})
+		}
+		return l.Owner, reached, nil
+	}
+	rel, err := w.rootRel(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range w.Externals {
+		if l.Owner != nil && (r == l.Owner || hasPathPrefix(l.Owner.Path, r.Path)) {
+			continue // the pattern starts inside r already
+		}
+		if rest := within(rel, r.Path); len(rest) > 0 {
+			reached = append(reached, Target{Repo: r, Pathspecs: rest})
+		}
+	}
+	return l.Owner, reached, nil
+}
+
+// Whole reports whether a pathspec covers all of a repo.
+func Whole(spec string) bool { return spec == "." || strings.Trim(spec, "*") == "" }
 
 // Location is where a path lies in the tree.
 type Location struct {
@@ -393,13 +490,24 @@ func (w *Workspace) Locate(p string) (Location, error) {
 	return l, nil
 }
 
-// rootRel turns a command-line path into a slash path relative to the root ("." for the root itself).
-func (w *Workspace) rootRel(p string) (string, error) {
-	abs := p
-	if !filepath.IsAbs(abs) {
-		abs = filepath.Join(w.Cwd, p)
+// Abs returns the absolute form of a path given on the command line, relative to the current directory.
+func (w *Workspace) Abs(p string) string {
+	switch {
+	case filepath.IsAbs(p):
+		return p
+	case p != "" && os.IsPathSeparator(p[0]): // on Windows: from the top of the current drive
+		return filepath.VolumeName(w.Cwd) + p
 	}
-	rel, err := filepath.Rel(w.Root, abs)
+	return filepath.Join(w.Cwd, p)
+}
+
+// rootRel turns a command-line path into a slash path relative to the root ("." for the root itself). An empty path is an error, as it is
+// for git: it comes from a variable that isn't set, and taking it for the current directory would cover everything.
+func (w *Workspace) rootRel(p string) (string, error) {
+	if p == "" {
+		return "", errors.New(`an empty path is no path; the current directory is "."`)
+	}
+	rel, err := filepath.Rel(w.Root, w.Abs(p))
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%s: outside %s", p, w.Root)
 	}
@@ -414,17 +522,21 @@ func (w *Workspace) owner(rel string) (*Repo, string) {
 			best = r
 		}
 	}
-	if best != nil {
-		spec := strings.TrimPrefix(rel[len(best.Path):], "/")
-		if spec == "" {
+	spec := rel
+	switch {
+	case best != nil:
+		if spec = strings.TrimPrefix(rel[len(best.Path):], "/"); spec == "" {
 			spec = "."
 		}
-		return best, spec
+	case w.RootRepo != nil:
+		best = w.RootRepo
+	default:
+		return nil, ""
 	}
-	if w.RootRepo != nil {
-		return w.RootRepo, rel
+	if strings.HasPrefix(spec, ":") {
+		spec = "./" + spec // a file name, not pathspec magic
 	}
-	return nil, ""
+	return best, spec
 }
 
 // Display turns a path relative to repo r into one relative to the current directory, as git prints paths.

@@ -91,9 +91,12 @@ Every command covers **all repos, wherever in the tree you run it**. To narrow t
 - `-g <group>` selects the externals in a [group](#groups); `-g 'libs,!go'` those in `libs` but not in `go`.
 - Paths select the repos owning them. A directory covers every external below it: `pit add .` at the root stages in all repos,
   `pit status libs` shows only the repos under `libs/`.
+- Git's patterns work as if all repos were one: `pit grep TODO '*.go'` at the root searches the `.go` files of all repos. `':!<path>'`,
+  also with a pattern, leaves files out: `pit restore . ':!libs/core/notes.md'`, `pit diff ':!*.lock'`. pit refuses git's other pathspec
+  magic, such as `':(icase)...'`.
 
 `-r` and `-g` can be repeated and combined and select the repos matching any of them. Together with paths, only the selected repos
-owning those paths remain.
+owning those paths remain; it is an error if none does.
 
 | Command | What it does |
 |---|---|
@@ -108,7 +111,7 @@ owning those paths remain.
 | `pit rm [--recursive] [--cached] <path>...` | Remove files and stage that, routed the same way, once all repos pass git's checks |
 | `pit mv <source>... <destination>` | Move or rename files in the repo that owns them |
 | `pit commit [-a] [-m <msg>]... [-F <file>] [-n] [<path>...]` | Commit in every repo with something to commit, all with the same message |
-| `pit commit --continue` / `--abort` | Finish, or forget, a pit commit that stopped halfway |
+| `pit commit --continue [-n]` / `--abort` | Finish, or forget, a pit commit that stopped halfway |
 | `pit commit --amend [-a] [-m <msg> \| --no-edit]` | Amend the last pit commit |
 | `pit revert [-m <msg> \| --no-edit] <commit>` | Revert a pit commit, as one new pit commit |
 | `pit stash [push \| pop \| apply \| drop \| list]` | Stash in every repo with changes, and bring back exactly those stashes |
@@ -122,7 +125,7 @@ owning those paths remain.
 | `pit refreset [-n \| -y]` | Make the externals' clones fresh checkouts of their reference branch, after showing what is lost and asking |
 | `pit tag` | The latest tag of each repo and the commits since |
 | `pit tag -r <repo> <name>` | Tag HEAD of the selected repos |
-| `pit pushtag [-i \| -y] -r <repo> <name>` | Tag, then push as `pit push` does |
+| `pit pushtag [-i \| -y] -r <repo> <name>` | Tag, then push as `pit push` does, unless something would keep a repo from being pushed |
 | `pit each [--] <git args>` | Run any git command in each repo |
 | `pit completion bash \| powershell` | Print the script for [shell completion](#installation) |
 | `pit version` | Show the version |
@@ -130,6 +133,8 @@ owning those paths remain.
 - **Git options.** Options pit doesn't know are passed on to git: `pit diff --staged`, `pit pull --rebase`,
   `pit push --force-with-lease`. Give an option its value in the same argument (`--source=HEAD~1`, `-U5`). `-r` and `-g` are pit's, so
   use the long form of git options with those letters (`pit pull --rebase`, not `-r`).
+- **Revisions.** `diff`, `log` and `grep` take paths, but no revisions; `pit each -- diff HEAD~1` does. As with git, a path has to exist,
+  so that a mistyped one doesn't go unnoticed; one that is gone goes after `--`: `pit log -- old.go`.
 - **Help.** `-h` or `--help` after any command but `each` shows pit's help.
 - **Paths** in output are relative to the current directory, as git prints them.
 - **Order and locking.** `status`, `log`, `grep` and `fetch` work on the repos in parallel. Everything that changes something runs repo by
@@ -165,15 +170,15 @@ Fast-forward
 ```
 
 `diff`, `log` and `show` stay one diff and one log of the whole tree. `add` and `restore` are silent and use blocks only with `-p` /
-`-i`, when git asks hunk by hunk.
+`-i`, when git asks hunk by hunk, and `add` with `-n` / `-v`, when it lists files.
 
 Output to a terminal is lightly colored. `NO_COLOR` set to anything turns that off; `--color[=always|never|auto]` or `--no-color`,
 before or after the command, decides it either way, also for the git output pit shows (`pit --color diff | less -R`).
 
-**Pager.** In a terminal, `diff`, `grep`, `log` and `show` page their output, as git does: with the pager git would use (`GIT_PAGER`,
-`core.pager`, `PAGER`, else `less`), run through the shell, with `LESS=FRX` unless `LESS` is set. On Windows, pit finds the shell and
-`less` in the Git for Windows installation git comes from. `--no-pager`, before or after the command, prints straight to the terminal; a
-pager of `cat` does the same.
+**Pager.** In a terminal, `diff`, `grep`, `log`, `show`, `graph` and `changes` page their output, as git does: with the pager git would
+use (`GIT_PAGER`, `core.pager`, `PAGER`, else `less`), run through the shell, with `LESS=FRX` unless `LESS` is set. On Windows, pit finds
+the shell and `less` in the Git for Windows installation git comes from. `--no-pager`, before or after the command, prints straight to the
+terminal; a pager of `cat` does the same. If the pager fails, for example because it isn't installed, so does pit.
 
 ### `pit sync`
 
@@ -181,8 +186,9 @@ For each external:
 
 - **Directory missing or empty:** cloned, with the configured branch checked out. An empty remote repo is cloned too, with that branch
   started. git may ask for credentials there, under the external's header, before cloning: pit first looks at the remote's branches.
-- **Already a git repo:** pit checks that `origin` is the configured URL (`https://`, `ssh://` and `git@host:path` spellings and a
-  trailing `.git` don't matter) and warns if not. Nothing is changed.
+- **Already a git repo:** pit checks that `origin` is the configured URL (`https://`, `ssh://` and `git@host:path` spellings, default
+  ports, relative paths, short forms from git's `insteadOf` settings and a trailing `.git` don't matter) and warns if not. Nothing is
+  changed.
 - **Exists, but isn't empty and isn't a repo:** an error for this external. pit never overwrites or adopts content.
 
 It also updates the ignore entries that keep the externals out of the repos holding them: the root repo's
@@ -225,7 +231,7 @@ Ahead/behind are as of the last fetch; `--fetch` fetches first. pit says so when
 
 Runs `git diff` in every repo with each repo's location in the paths (`a/libs/core/README.md`), so the output reads as one diff of the
 whole tree. Diff options are passed on (`--staged`, `--exit-code`, ...). Options that list files instead of a patch (`--stat`,
-`--name-only`, `--name-status`, ...) give a block per repo, as git prints those paths relative to the repo.
+`--name-only`, `--name-status`, `--check`, ...) give a block per repo, as git prints those paths relative to the repo.
 
 ### `pit grep`
 
@@ -244,8 +250,8 @@ Runs `git rm` for each path in the repo that owns it, so each removal is staged 
 - **`--recursive`** removes directories. It is git rm's `-r`, which has no long form, while `-r` selects repos in pit. Other options go to
   git: `--cached` only untracks the files and keeps them, `-f` removes files with changes, `-n` only shows what would be removed, `-q`
   doesn't list it.
-- **Files, not externals.** A path that is an external's directory or contains externals would remove everything in them, so pit refuses
-  it. To drop an external, remove it from `pit-externals.json` and run `pit sync`.
+- **Files, not externals.** A path that is an external's directory or contains externals, or a pattern such as `'*'` that covers one, would
+  remove everything in them, so pit refuses it. To drop an external, remove it from `pit-externals.json` and run `pit sync`.
 - git rm lists the removed files relative to its repo, so each repo gets a block.
 
 ### `pit mv`
@@ -268,7 +274,8 @@ One message, one commit per repo:
 1. **Collect** the repos with staged changes, or with `-a`, with changes to tracked files.
 2. **Check** before anything is committed: every repo must be readable, on a branch, without unresolved conflicts or an operation
    (merge, rebase, ...) in progress, and a git identity must be configured. All problems are listed at once, and nothing is committed.
-3. **Message** from `-m` (several are joined as paragraphs), `-F <file>`, or git's editor, opened once with the changes of every repo.
+3. **Message** from `-m` (several are joined as paragraphs), `-F <file>`, or git's editor, opened once with the changes of every repo. As
+   with git, nothing is committed if the message is empty or the editor fails, as after `:cq` in vim.
 4. **Commit** in each repo, one after the other, root last. Each repo's hooks run as usual; `-n` (`--no-verify`) skips them.
 
 **Paths** commit just those, as `git commit <paths>` does: their changes, staged or not, in the repos owning them, while other staged
@@ -278,7 +285,7 @@ externals below it. A path git doesn't know, such as a new file, is refused up f
 The commits are independent: nothing links them besides message, author and time, and there is no cross-repo atomicity. If a commit
 fails halfway, typically because of a hook, pit stops and lists what was committed and what wasn't. Then:
 
-- `pit commit --continue` commits the remaining repos with the same message, once the problem is fixed.
+- `pit commit --continue` commits the remaining repos with the same message, once the problem is fixed, or with `-n`, without the hooks.
 - `pit commit --abort` forgets the interrupted commit; the commits already made stay.
 
 **Amending.** `pit commit --amend` amends the commits of the last pit commit, offering their message in the editor (or use `-m`, or
@@ -292,21 +299,24 @@ the commits that belong with it in the other repos, the way `pit log` groups the
 each, all with the same message: as git words it, `Revert "<subject>"`, with each repo's reverted commit, in the editor unless `-m`, `-F`
 or `--no-edit` decide it. `-r` and `-g` limit the revert to some of the repos.
 
-Every repo must be clean, on a branch and in no operation; merge commits are refused, as they need `git revert -m`. It is a pit commit
-like any other: if a revert conflicts, pit stops there; resolve the conflicts and `git add` the files in that repo, then
-`pit commit --continue` commits it and reverts the rest. `pit commit --amend` amends it.
+Every repo must be clean, on a branch and in no operation; merge commits are refused, as they need `git revert -m`. A repo in which
+nothing is left to revert is skipped. It is a pit commit like any other: if a revert conflicts, pit stops there; resolve the conflicts and
+`git add` the files in that repo, then `pit commit --continue` commits it, unless `git revert --continue` did already, and reverts the
+rest. `pit commit --amend` amends it.
 
 ### `pit stash`
 
 `pit stash [push] [-m <msg>] [-u] [<path>...]` runs `git stash push` in each repo with changes and records which repos it stashed in, in
 `.pit/`, as one pit stash. `pit stash pop` brings back exactly those stashes, whatever else is stashed in the repos. Options go to git;
 paths limit the stash, as with git. `-u` stashes untracked files too; `--all` is refused, as the ignored files it would stash include the
-clones of externals and pit's `.pit/`.
+clones of externals and pit's `.pit/`. For the same reason, `-u` is refused while the [ignore entries](#pit-sync) are out of date. And as
+pit finds its root by `pit-externals.json`, it stashes a change to that file, but not one that was never committed.
 
 - `pit stash list` shows the pit stashes, newest first, numbered from 0, each with its message and repos.
 - `pit stash pop`, `apply` and `drop` use the newest pit stash, or the one with the given number: `pit stash pop 1`.
 - A stash popped or dropped with git since is left out with a warning. If git can't pop a stash, typically because of a conflict, pit
-  stops there and keeps the rest of the pit stash for the next `pit stash pop`; git keeps that repo's stash, as always.
+  stops there and keeps the rest of the pit stash for the next `pit stash pop`; git keeps that repo's stash, as always. The part of a repo
+  that isn't there at the moment is kept, too.
 
 ### `pit log`
 
@@ -382,9 +392,12 @@ to   3c4d5e6 Merge branch 'feature/x'
   its own afterwards, as [Credentials](#commands) describes; credential helpers and ssh's agent work as usual.
 - `pit pull` runs `git pull` in every repo that has an upstream, honoring your git config (`pull.rebase`, `pull.ff`) and the options
   you pass (`--rebase`, `--ff-only`, ...). A repo that fails, e.g. with a conflict, doesn't stop the others; the summary lists it, and
-  you resolve it there with git.
+  you resolve it there with git. The clone of a remote that is still empty is skipped.
 - An external that isn't on its reference branch, the `branch` its config sets, is skipped with a warning. Naming what to pull
   (`pit pull -r app origin feature/x`) pulls it anyway.
+- A repo with externals inside, the root repo included, is fetched first. It isn't pulled if what comes would take the place of an
+  external's clone: files in its directory, or a file where a directory above it is. git would [overwrite or delete](#nested-externals)
+  the clone for that, so move it elsewhere first, or delete it if everything in it is pushed.
 
 ### `pit push`
 
@@ -398,14 +411,18 @@ tag v1.4.1 -> origin
 ```
 
 - The branch goes to its upstream branch, as shown, whatever `push.default` says. A branch that never had an upstream is pushed to
-  `origin` with `-u`.
-- A repo that has diverged from its upstream is marked `(can't push)`; `pit pull` it first. `--force`, `--force-with-lease` and
-  `--force-if-includes` lift that check.
+  `origin` with `-u`; one whose upstream is a branch of the repo itself is skipped.
+- A repo that has diverged from its upstream is marked `(can't push)`; `pit pull` it first, or force the push. The plan then lists the
+  commits that the upstream loses:
+  - `--force-with-lease` drops only commits that the branch here once had, such as the old version of one you amended. If the upstream has
+    any other, somebody pushed it, and the repo stays marked. git's own check of that would no longer notice, as pit has just fetched.
+  - `--force` drops any. Both also take the upstream back to a branch you have set back, which otherwise has nothing to push.
 - A branch whose upstream is gone, typically deleted on the remote once merged, is not published again. pit skips it, or marks it
   `(can't push)` if it has commits that are on no remote branch; `git push -u` in that repo publishes it again.
 - **Tags** on the pushed branch that the remote doesn't have yet go along, in one atomic push with the branch, so a tag never reaches
   the remote without its commits. A repo with nothing new but a tag is pushed, too. Tags that aren't on the branch stay local, and pit
-  mentions them. `--tags` and `--follow-tags`, which push tags by git's rules instead, are refused.
+  mentions them. `--tags` and `--follow-tags`, which push tags by git's rules instead, are refused. pit's fetch doesn't delete new tags,
+  even if `fetch.pruneTags` is set.
 
 **2. The questions.** pit asks repo by repo; repos that can't be pushed are skipped:
 
@@ -465,12 +482,14 @@ The first line is what the clone has checked out, with ↑ and ↓ for the commi
 In each external, one by one: it ends a merge, rebase, cherry-pick, revert, `git am` or bisect in progress, checks out the reference
 branch as origin has it (`git checkout -f -B main origin/main`, then `git reset --hard`), makes `origin/main` its upstream, and deletes
 everything git doesn't track (`git clean -ffdx`): untracked and ignored files, build output, and git repos inside that aren't externals.
-The externals inside an external are kept, and so are other local branches, stashes and tags. Commits that are on no branch any more
-can still be found in `git reflog` for a while.
+Such repos, also linked worktrees and those deep inside an ignored directory, are listed one by one, as they may hold work that is nowhere
+else. The externals inside an external are kept, and so are other local branches, stashes and tags. Submodules are left as they are.
+Commits that are on no branch any more can still be found in `git reflog` for a while.
 
 - It fetches just the reference branch from origin first, whatever the clone's fetch configuration. Before anything is reset, pit checks
   every external: origin must be the configured URL, it must have the reference branch, the branch must not be checked out in another
-  worktree, and no git may hold the index lock. A problem anywhere resets nothing.
+  worktree, no git may hold the index lock, and nothing may endanger an external inside: files that the reference branch has in its place,
+  or a git repo around it that is no external. A problem anywhere resets nothing.
 - `-n` (`--dry-run`) shows the plan only, `-y` (`--yes`) resets without asking. Without an answer on stdin nothing is reset.
 - The root repo is never reset; select externals with `-r` and `-g`. Externals that aren't cloned are left to `pit sync`.
 
@@ -490,10 +509,12 @@ v0.2.1
 ```
 
 - `pit tag -r core v1.4.1` tags HEAD of the repos selected with `-r` or `-g`. Each repo has versions of its own, so the repos must be
-  named. All are checked first (a commit to tag, no tag of that name yet); if one can't be tagged, none is. The tags are lightweight.
+  named. All are checked first (a commit to tag, no tag of that name yet); if one can't be tagged, none is. The tags are lightweight, also
+  with `tag.gpgSign`. Of several lightweight tags on one commit, the highest version counts as the latest.
 - `pit pushtag -r core v1.4.1` tags, then pushes those repos as `pit push` does (`-i` and `-y` work, too), the tag along with any
-  commits not pushed yet. It refuses a name the remote already has a tag of. If you answer `n`, the tag stays local, and a later
-  `pit push` publishes it.
+  commits not pushed yet. It fetches and checks first, and tags nothing if the remote already has a tag of that name or a repo couldn't be
+  pushed, for example because it has diverged from its upstream or its HEAD is detached. If you answer `n`, the tag stays local, and a
+  later `pit push` publishes it.
 
 ### `pit each`
 
@@ -505,6 +526,8 @@ pit each -- switch -c feature/x
 pit each -r app -r core -- tag v1.0
 pit each stash
 ```
+
+In a terminal, git pages there by itself; `pit each --no-pager log -3` hands git that option.
 
 ## Configuration
 
@@ -631,11 +654,14 @@ To keep `myplugin`'s clone out of `app`, `pit sync` maintains a block in the `.g
 - `myplugin` can only go where `app` tracks no files; otherwise `pit sync` refuses to clone it.
 - When `myplugin` is removed from the config, `pit sync` removes its entry and leaves the clone as it is. `app` then sees it as
   untracked.
-- If `app` is a linked worktree, the block is in the main worktree's `.git/info/exclude`, which all its worktrees share.
+- If `app` is a linked worktree, the block is in the main worktree's `.git/info/exclude`, which all its worktrees share. If several of
+  them are externals, the block lists what is inside any of them.
 
-**Make sure `app` never gets files in `plugins/myplugin`**, on any branch. To git, ignored files are expendable: switching `app` to a
-branch that has files there overwrites `myplugin`'s files with them, and switching back deletes them. Ignore rules only decide what git
-picks up, not what it may write.
+**Make sure `app` never gets files in `plugins/myplugin`, nor a file called `plugins`**, on any branch. To git, ignored files are
+expendable: switching `app` to a branch that has files there, or pulling one, overwrites `myplugin`'s files with them, and switching back
+deletes them; a file in place of `plugins/` replaces the clone altogether, commits that aren't pushed included. Ignore rules only decide
+what git picks up, not what it may write. `pit pull` and `pit refreset` check for that before they change anything; git itself and pit's
+other commands don't.
 
 ## Local state
 

@@ -3,10 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/patrickbergner/pit/internal/config"
 	"github.com/patrickbergner/pit/internal/git"
 	"github.com/patrickbergner/pit/internal/ui"
 	"github.com/patrickbergner/pit/internal/workspace"
@@ -27,13 +30,34 @@ type pitStash struct {
 
 type stashRef struct {
 	Repo string `json:"repo"`
-	Hash string `json:"hash"` // the stash commit
+	Path string `json:"path,omitempty"` // the external's
+	Hash string `json:"hash"`           // the stash commit
+}
+
+// find returns the repo the stash is in. If the config doesn't have it, the external is looked for where it was: a stash that holds the
+// change adding it to the config takes it out until it is popped.
+func (ref stashRef) find(w *workspace.Workspace) (*workspace.Repo, error) {
+	r, err := byName(w, ref.Repo)
+	if err == nil || ref.Path == "" {
+		return r, err
+	}
+	r = &workspace.Repo{Name: ref.Repo, Path: ref.Path, Dir: filepath.Join(w.Root, filepath.FromSlash(ref.Path)),
+		Ext: &config.External{Name: ref.Repo, Path: ref.Path}}
+	if !r.Cloned() {
+		return nil, err
+	}
+	return r, nil
 }
 
 func cmdStash(w *workspace.Workspace, args []string) error {
 	sub := "push"
-	if len(args) > 0 && slices.Contains([]string{"push", "pop", "apply", "drop", "list"}, args[0]) {
-		sub, args = args[0], args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "push", "pop", "apply", "drop", "list":
+			sub, args = args[0], args[1:]
+		case "show", "branch", "clear", "save", "create", "store", "export", "import": // git's others, which aren't meant as paths
+			return fmt.Errorf("stash: pit has no stash %s; it has push, pop, apply, drop and list", args[0])
+		}
 	}
 	switch sub {
 	case "push":
@@ -46,7 +70,7 @@ func cmdStash(w *workspace.Workspace, args []string) error {
 
 // stashPush runs git stash push in each selected repo with changes and records the stashes it made as one pit stash.
 func stashPush(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("stash", args, spec{values: []string{"m|message"}, passthrough: true})
+	p, err := parseArgs("stash", args, spec{values: []string{"m|message"}, passthrough: true, flags: "kpSuaq"})
 	if err != nil {
 		return err
 	}
@@ -59,31 +83,42 @@ func stashPush(w *workspace.Workspace, args []string) error {
 	if _, err := w.ReadState(stashFile, &rec); err != nil {
 		return err
 	}
-	targets, err := p.targets(w)
+	untracked := hasOpt(p.opts, "-u", "--include-untracked")
+	patch := hasOpt(p.opts, "-p", "--patch")
+	staged := hasOpt(p.opts, "-S", "--staged") && !patch // as for git
+	has := tracks
+	if untracked {
+		has = holds
+	}
+	targets, err := p.owned(w, "stash", has)
 	if err != nil {
 		return err
 	}
-	var owning []workspace.Target
-	for _, t := range targets {
-		if t = ownPathspecs(t); len(p.paths) == 0 || len(t.Pathspecs) > 0 {
-			owning = append(owning, t)
+	if err := p.checkPaths(w, "stash", ""); err != nil {
+		return err
+	}
+	if untracked {
+		if err := keptOut(w, "stash", targets); err != nil {
+			return err
 		}
 	}
-	untracked := hasOpt(p.opts, "-u", "--include-untracked")
 	var todo []workspace.Target
 	var problems []string
-	for i, s := range readStatuses(owning) {
-		r := owning[i].Repo
+	for i, s := range readStatuses(targets) {
+		r := targets[i].Repo
 		switch {
 		case s.err != nil:
 			problems = append(problems, fmt.Sprintf("%s: %s", r.Label(), s.err))
-		case !s.TrackedChanges() && (!untracked || s.Clean()): // nothing to stash
+		case !s.TrackedChanges() && (!untracked || s.Clean()) || staged && !s.Staged(): // nothing to stash
 		case s.Unborn:
 			problems = append(problems, r.Label()+": has no commits yet, so git can't stash its changes")
 		case s.Conflicts():
 			problems = append(problems, r.Label()+": has unresolved conflicts")
+		case r.IsRoot() && takesConfig(s.Status, untracked, hasOpt(p.opts, "-k", "--keep-index")):
+			problems = append(problems, fmt.Sprintf("%s: %s isn't committed yet, so the stash would take it away, and pit needs it to find "+
+				"its root; commit it first", r.Label(), config.FileName))
 		default:
-			todo = append(todo, owning[i])
+			todo = append(todo, targets[i])
 		}
 	}
 	if len(problems) > 0 {
@@ -113,9 +148,14 @@ func stashPush(w *workspace.Workspace, args []string) error {
 		header(t.Repo)
 		err := git.Pass(t.Repo.Dir, pathspecArgs(slices.Clone(gitArgs), t)...)
 		ui.End()
-		if after, _ := git.Output(t.Repo.Dir, "rev-parse", "-q", "--verify", "refs/stash"); after != "" && after != before {
-			made.Repos = append(made.Repos, stashRef{t.Repo.Name, after})
+		after, _ := git.Output(t.Repo.Dir, "rev-parse", "-q", "--verify", "refs/stash")
+		var exit *exec.ExitError
+		switch {
+		case after != "" && after != before:
+			made.Repos = append(made.Repos, stashRef{t.Repo.Name, t.Repo.Path, after})
 			stashed = append(stashed, t.Repo.Label())
+		case patch && errors.As(err, &exit) && exit.ExitCode() == 1: // no hunk was chosen here, which git calls a failure
+			continue
 		}
 		if err != nil {
 			failure = fmt.Errorf("%s: git stash failed", t.Repo.Label())
@@ -142,17 +182,17 @@ func stashPush(w *workspace.Workspace, args []string) error {
 	return nil
 }
 
-func labels(targets []workspace.Target) []string {
-	l := make([]string, len(targets))
-	for i, t := range targets {
-		l[i] = t.Repo.Label()
-	}
-	return l
+// takesConfig reports whether a stash of the root repo takes pit's config file away: one that was never committed, as git puts a changed one
+// back to its last version.
+func takesConfig(s *workspace.Status, untracked, keepsIndex bool) bool {
+	return slices.ContainsFunc(s.Entries, func(e workspace.Entry) bool {
+		return e.Path == config.FileName && (e.XY[0] == 'A' && !keepsIndex || e.Untracked() && untracked)
+	})
 }
 
 // stashUse pops, applies or drops a pit stash, the newest unless its number is given, in each of its repos.
 func stashUse(w *workspace.Workspace, sub string, args []string) error {
-	p, err := parseArgs("stash", args, spec{passthrough: true})
+	p, err := parseArgs("stash", args, spec{passthrough: true, flags: "q"})
 	if err != nil {
 		return err
 	}
@@ -171,15 +211,20 @@ func stashUse(w *workspace.Workspace, sub string, args []string) error {
 
 	// The record is pit's own: since, a stash may have been popped or dropped with git, or its repo removed.
 	type step struct {
-		ref   stashRef
-		repo  *workspace.Repo
-		index int // in the repo's stash list
+		ref  stashRef
+		repo *workspace.Repo
 	}
 	var steps []step
+	var missing []string // the repos that aren't there, whose stashes stay in the record
+	stays := map[stashRef]bool{}
 	for _, ref := range rec.Stashes[idx].Repos {
-		r, err := byName(w, ref.Repo)
+		r, err := ref.find(w)
 		if err != nil {
 			ui.Warn("%s; leaving its stash %.7s out", err, ref.Hash)
+			if sub != "drop" {
+				missing = append(missing, workspace.Label(ref.Repo))
+				stays[ref] = true
+			}
 			continue
 		}
 		i, err := stashIndex(r, ref.Hash)
@@ -189,7 +234,7 @@ func stashUse(w *workspace.Workspace, sub string, args []string) error {
 		case i < 0:
 			ui.Warn("%s: its stash %.7s is gone (popped or dropped with git?); leaving it out", r.Label(), ref.Hash)
 		default:
-			steps = append(steps, step{ref, r, i})
+			steps = append(steps, step{ref, r})
 		}
 	}
 
@@ -200,8 +245,14 @@ func stashUse(w *workspace.Workspace, sub string, args []string) error {
 		if failure = stopped(); failure != nil {
 			break
 		}
+		// looked up only now: worktrees of one repository share its stashes, and a pop in one renumbers those of the other
+		i, err := stashIndex(s.repo, s.ref.Hash)
+		if err != nil || i < 0 {
+			failure = fmt.Errorf("%s: its stash %.7s can't be found", s.repo.Label(), s.ref.Hash)
+			break
+		}
 		header(s.repo)
-		err := git.Pass(s.repo.Dir, append(slices.Clone(gitArgs), fmt.Sprintf("stash@{%d}", s.index))...)
+		err = git.Pass(s.repo.Dir, append(slices.Clone(gitArgs), fmt.Sprintf("stash@{%d}", i))...)
 		ui.End()
 		if err != nil {
 			failure = fmt.Errorf("%s: git stash %s failed", s.repo.Label(), sub)
@@ -211,12 +262,10 @@ func stashUse(w *workspace.Workspace, sub string, args []string) error {
 	}
 
 	// What stays of the pit stash: after pop and drop, the stashes not used yet; git keeps the one whose pop failed.
-	var keep []stashRef
 	for i, s := range steps {
-		if sub == "apply" || i >= done {
-			keep = append(keep, s.ref)
-		}
+		stays[s.ref] = sub == "apply" || i >= done
 	}
+	keep := slices.DeleteFunc(slices.Clone(rec.Stashes[idx].Repos), func(ref stashRef) bool { return !stays[ref] })
 	if len(keep) > 0 {
 		rec.Stashes[idx].Repos = keep
 	} else {
@@ -245,6 +294,9 @@ func stashUse(w *workspace.Workspace, sub string, args []string) error {
 		}
 		ui.Note("not done: %s; pit stash %s again takes it up once the problem is solved", strings.Join(rest, ", "), sub)
 		return errSilent
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("stash %s: not done in %s; the pit stash keeps that part", sub, strings.Join(missing, ", "))
 	}
 	return nil
 }
@@ -292,7 +344,7 @@ func stashList(w *workspace.Workspace, args []string) error {
 		names := make([]string, len(st.Repos))
 		for i, ref := range st.Repos {
 			names[i] = workspace.Label(ref.Repo)
-			r, err := byName(w, ref.Repo)
+			r, err := ref.find(w)
 			if err != nil {
 				names[i] += " (gone)"
 				continue

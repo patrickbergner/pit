@@ -49,20 +49,7 @@ func pathTargets(w *workspace.Workspace, repos []*workspace.Repo, paths []string
 	if err != nil {
 		return nil, err
 	}
-	var targets []workspace.Target
-	for _, t := range routed {
-		if slices.Contains(repos, t.Repo) {
-			targets = append(targets, t)
-		}
-	}
-	if len(targets) == 0 {
-		names := make([]string, len(repos))
-		for i, r := range repos {
-			names[i] = r.Label()
-		}
-		return nil, fmt.Errorf("the paths lie outside %s", strings.Join(names, ", "))
-	}
-	return targets, nil
+	return onlyIn(routed, repos)
 }
 
 // cmdGraph shows the history of the repo the current directory is in as git log --graph draws it, with git's colors for the branch lines
@@ -96,7 +83,7 @@ func cmdGraph(w *workspace.Workspace, args []string) error {
 // cmdChanges lists the files a commit changed, compared with the commit before it (the first parent of a merge), or the files that differ
 // between a commit and another revision. Names like HEAD~2 are the current repo's; a commit not found there is looked for in all repos.
 func cmdChanges(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("changes", args, spec{passthrough: true, gitArgs: true})
+	p, err := parseArgs("changes", args, spec{passthrough: true, flags: "puswbaRWz", gitArgs: true})
 	if err != nil {
 		return err
 	}

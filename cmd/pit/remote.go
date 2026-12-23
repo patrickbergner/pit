@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/patrickbergner/pit/internal/config"
 	"github.com/patrickbergner/pit/internal/git"
@@ -62,20 +64,32 @@ func inTurns[T any](repos []*workspace.Repo, doing string, f func(r *workspace.R
 
 // fetchAll fetches the repos in parallel, with turns for those that need credentials (see inTurns). Afterwards, each repo that printed
 // something gets a block with it; quiet shows only failures.
-func fetchAll(repos []*workspace.Repo, opts []string, quiet bool) error {
-	return fetchEach(repos, func(*workspace.Repo) []string { return opts }, quiet)
+func fetchAll(w *workspace.Workspace, repos []*workspace.Repo, opts []string, quiet bool) error {
+	return fetchEach(w, repos, func(*workspace.Repo) []string { return opts }, quiet)
 }
 
+// keepTags are the options for a git fetch that comes before a push: with fetch.pruneTags, it would delete the new tags, as the remote
+// doesn't have them yet.
+var keepTags = []string{"--no-prune-tags"}
+
 // fetchEach is fetchAll with arguments for git fetch per repo.
-func fetchEach(repos []*workspace.Repo, optsFor func(*workspace.Repo) []string, quiet bool) error {
+func fetchEach(w *workspace.Workspace, repos []*workspace.Repo, optsFor func(*workspace.Repo) []string, quiet bool) error {
 	type result struct {
 		out []byte
 		err error
+	}
+	// Worktrees of one repository share its refs, which one git fetch at a time can lock: they take turns.
+	turns := map[*workspace.Repo]*sync.Mutex{}
+	for _, r := range repos {
+		turns[w.Worktrees(r)[0]] = &sync.Mutex{}
 	}
 	fetch := func(r *workspace.Repo, asking bool) result {
 		if !r.HasRemotes() {
 			return result{}
 		}
+		turn := turns[w.Worktrees(r)[0]]
+		turn.Lock()
+		defer turn.Unlock()
 		run := git.Combined
 		if asking {
 			run = git.Asking
@@ -87,19 +101,14 @@ func fetchEach(repos []*workspace.Repo, optsFor func(*workspace.Repo) []string, 
 	results := inTurns(repos, "to fetch", fetch, needsCredentials)
 	var failed []string
 	for i, res := range results {
-		out := strings.TrimRight(string(res.out), "\n")
 		if res.err != nil {
 			failed = append(failed, repos[i].Label())
-		} else if quiet || out == "" {
+		} else if quiet || len(res.out) == 0 {
 			continue
 		}
 		header(repos[i])
-		if out != "" {
-			fmt.Println(out)
-		} else {
-			ui.Error("%s", res.err)
-		}
-		if git.NeedsCredentials(out) {
+		printOutput(res.out, res.err)
+		if git.NeedsCredentials(string(res.out)) {
 			noteCredentials(repos[i])
 		}
 		ui.End()
@@ -119,11 +128,31 @@ func cmdFetch(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
-	return fetchAll(repos, p.opts, false)
+	return fetchAll(w, repos, p.opts, false)
+}
+
+// pullValues are the git pull options whose value can be an argument of its own.
+var pullValues = []string{"-s", "--strategy", "-X", "--strategy-option", "--cleanup", "--upload-pack", "--depth", "--deepen",
+	"--shallow-since", "--shallow-exclude", "--refmap", "-o", "--server-option", "--negotiation-tip"}
+
+// pullSource returns the arguments for git pull that name what to pull: a remote, and maybe branches.
+func pullSource(args []string) []string {
+	var source []string
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--":
+			return append(source, args[i+1:]...)
+		case !strings.HasPrefix(a, "-"):
+			source = append(source, a)
+		case !strings.Contains(a, "=") && hasOpt([]string{a}, pullValues...):
+			i++
+		}
+	}
+	return source
 }
 
 func cmdPull(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("pull", args, spec{passthrough: true, gitArgs: true})
+	p, err := parseArgs("pull", args, spec{passthrough: true, flags: "qvnkfatp46", gitArgs: true})
 	if err != nil {
 		return err
 	}
@@ -131,45 +160,105 @@ func cmdPull(w *workspace.Workspace, args []string) error {
 	if err != nil {
 		return err
 	}
-	explicit := slices.ContainsFunc(p.opts, func(o string) bool { return !strings.HasPrefix(o, "-") })
+	source := pullSource(p.opts)
+	statuses := map[*workspace.Repo]repoStatus{}
 	var targets []workspace.Target
-	offBranch := map[*workspace.Repo]string{}
 	for _, s := range readStatuses(targetsOf(repos)) {
+		statuses[s.repo] = s
 		switch {
-		case s.err != nil:
-			ui.Error("%s: %s", s.repo.Label(), s.err)
-		case explicit:
-			targets = append(targets, workspace.Target{Repo: s.repo})
+		case s.err != nil || len(source) > 0:
 		case s.Detached:
 			ui.Note("%s: skipped, HEAD is detached", s.repo.Label())
-		case s.repo.Ext != nil && s.Branch != s.repo.Ext.Branch:
-			offBranch[s.repo] = fmt.Sprintf("skipped, on %s, not on its reference branch %s", s.Branch, s.repo.Ext.Branch)
-			targets = append(targets, workspace.Target{Repo: s.repo})
+			continue
+		case s.offReference(): // skipped in its turn
 		case s.Upstream == "" || s.UpstreamGone:
 			if s.repo.HasRemotes() {
 				ui.Note("%s: skipped, %s has no upstream", s.repo.Label(), s.Branch)
 			}
-		default:
-			targets = append(targets, workspace.Target{Repo: s.repo})
+			continue
+		}
+		targets = append(targets, workspace.Target{Repo: s.repo})
+	}
+	return eachInTurn("pull", targets, func(t workspace.Target) error {
+		r, s := t.Repo, statuses[t.Repo]
+		header(r)
+		defer ui.End()
+		if s.err != nil {
+			ui.Error("%s", s.err)
+			return s.err
+		}
+		if len(source) == 0 && s.offReference() {
+			ui.Warn("skipped, on %s, not on its reference branch %s", s.Branch, r.Ext.Branch)
+			return nil
+		}
+		pull := append([]string{"pull"}, p.opts...)
+
+		// Two things show only once the repo is fetched, so that comes first where they matter: whether a remote that was empty when it was
+		// cloned has the branch by now, and whether what comes would destroy the clone of an external inside.
+		unpublished := func() bool {
+			return len(source) == 0 && s.Unborn && !git.OK(r.Dir, "rev-parse", "-q", "--verify", "refs/remotes/"+s.Upstream)
+		}
+		empty := unpublished()
+		clones := slices.DeleteFunc(w.Inside(r), func(n *workspace.Repo) bool { return !n.Cloned() })
+		if !empty && (len(clones) == 0 || hasOpt(p.opts, "--dry-run")) {
+			return git.Pass(r.Dir, pull...)
+		}
+		fetch := []string{"fetch"}
+		if empty || len(source) > 0 || hasOpt(p.opts, "-q", "--quiet") { // with a source, git pull lists what it fetched once more
+			fetch = append(fetch, "--quiet")
+		}
+		if err := git.Pass(r.Dir, append(fetch, source...)...); err != nil {
+			return err
+		}
+		if unpublished() {
+			ui.Warn("skipped, %s doesn't exist yet", s.Upstream)
+			return nil
+		}
+		name := s.Upstream
+		if len(source) > 0 {
+			name = strings.Join(source, " ")
+		}
+		var taken []string
+		for _, commit := range fetchedToMerge(r) {
+			taken = append(taken, takenPlaces(r, clones, commit, name)...)
+		}
+		if len(taken) > 0 {
+			for _, t := range taken {
+				ui.Error("%s", t)
+			}
+			err := errors.New("not pulled, as git would overwrite or delete the clone there; move it elsewhere first, or delete it if " +
+				"everything in it is pushed")
+			ui.Error("%s", err)
+			return err
+		}
+		return git.Pass(r.Dir, pull...)
+	})
+}
+
+// fetchedToMerge returns the commits that the last git fetch in r left for git pull to merge or to rebase onto.
+func fetchedToMerge(r *workspace.Repo) []string {
+	data, _ := os.ReadFile(filepath.Join(r.GitDir(), "FETCH_HEAD"))
+	var commits []string
+	for _, l := range strings.Split(string(data), "\n") { // <commit>\t<"not-for-merge" or nothing>\t<where it is from>
+		if f := strings.SplitN(l, "\t", 3); len(f) == 3 && f[1] == "" {
+			commits = append(commits, f[0])
 		}
 	}
-	skip := func(t workspace.Target) string { return offBranch[t.Repo] }
-	return sequenceSkipping("pull", targets, true, skip, func(workspace.Target) []string {
-		return append([]string{"pull"}, p.opts...)
-	})
+	return commits
 }
 
 // pushStep is what pit push does in one repo: push the branch, its new tags, or both.
 type pushStep struct {
-	repo     *workspace.Repo
-	branch   string
-	dest     string   // e.g. origin/main; "" if only tags are pushed
-	setUp    bool     // no upstream yet: push -u origin <branch>
-	commits  []string // "<hash> <subject>"
-	remote   string   // where the tags go
-	mergeRef string   // the upstream branch on the remote (refs/heads/main), to push the branch to along with tags
-	tags     []string // new tags on the branch
-	blocked  string   // why the repo can't be pushed, e.g. it diverged from its upstream
+	repo    *workspace.Repo
+	branch  string
+	dest    string   // e.g. origin/main; "" if only tags are pushed
+	setUp   bool     // no upstream yet: push -u
+	commits []string // "<hash> <subject>"
+	drops   []string // the commits that a forced push takes off dest, in the same form
+	remote  string   // where branch and tags go
+	ref     string   // the branch on the remote, e.g. refs/heads/main
+	tags    []string // new tags on the branch
+	blocked string   // why the repo can't be pushed, e.g. it diverged from its upstream
 }
 
 // pushesBranch reports whether the step pushes the branch; otherwise it pushes only tags.
@@ -179,7 +268,13 @@ func (st pushStep) pushesBranch() bool { return st.dest != "" }
 func (st pushStep) what() string {
 	var parts []string
 	if st.pushesBranch() {
-		parts = append(parts, st.branch+" -> "+st.dest, ui.Plural(len(st.commits), "commit"))
+		parts = append(parts, st.branch+" -> "+st.dest)
+		if len(st.commits) > 0 || len(st.drops) == 0 {
+			parts = append(parts, ui.Plural(len(st.commits), "commit"))
+		}
+		if len(st.drops) > 0 {
+			parts = append(parts, "drops "+ui.Plural(len(st.drops), "commit")+" there")
+		}
 	}
 	if len(st.tags) > 0 {
 		t := tagList(st.tags, func(s string) string { return s })
@@ -192,22 +287,19 @@ func (st pushStep) what() string {
 }
 
 // args returns the arguments of the step's git push. The branch goes to its upstream branch by name, as the plan said, whatever
-// push.default and the like would make of a plain git push. With tags, branch and tags go in one atomic push, so that a tag never gets
-// to the remote without the commits it is on.
+// push.default and the like would make of a plain git push, and with full ref names, as a tag may have the same one. With tags, branch and
+// tags go in one atomic push, so that a tag never gets to the remote without the commits it is on.
 func (st pushStep) args(opts []string) []string {
 	args := []string{"push"}
 	if st.pushesBranch() && len(st.tags) > 0 {
 		args = append(args, "--atomic")
 	}
-	switch {
-	case st.setUp:
-		args = append(args, "-u", "origin", st.branch)
-	case st.pushesBranch() && st.remote != "" && st.mergeRef != "":
-		args = append(args, st.remote, "refs/heads/"+st.branch+":"+st.mergeRef)
-	case st.pushesBranch():
-		// the upstream is a branch of the repo itself: as git push does it
-	default:
-		args = append(args, st.remote)
+	if st.setUp {
+		args = append(args, "-u")
+	}
+	args = append(args, st.remote)
+	if st.pushesBranch() {
+		args = append(args, "refs/heads/"+st.branch+":"+st.ref)
 	}
 	for _, t := range st.tags {
 		args = append(args, "refs/tags/"+t)
@@ -228,7 +320,8 @@ func tagList(tags []string, paint func(string) string) string {
 }
 
 func cmdPush(w *workspace.Workspace, args []string) error {
-	p, err := parseArgs("push", args, spec{bools: []string{"n|dry-run", "i|interactive", "y|yes"}, passthrough: true, noPaths: true})
+	p, err := parseArgs("push", args, spec{bools: []string{"n|dry-run", "i|interactive", "y|yes"}, passthrough: true, flags: "fuqvd46",
+		noPaths: true})
 	if err != nil {
 		return err
 	}
@@ -239,7 +332,7 @@ func cmdPush(w *workspace.Workspace, args []string) error {
 	if err := pushOptions(p); err != nil {
 		return err
 	}
-	if err := fetchAll(repos, nil, true); err != nil {
+	if err := fetchAll(w, repos, keepTags, true); err != nil {
 		return err
 	}
 	_, err = pushRepos(w, p, repos)
@@ -259,6 +352,50 @@ func pushOptions(p *parsed) error {
 	return nil
 }
 
+// How a push may drop commits that its upstream branch has: not at all, only commits that the branch once had here, too, or any.
+const (
+	noForce = iota
+	forceOwn
+	forceAny
+)
+
+// forcing tells how the options for git push force it. --force-with-lease protects commits nobody here has seen: git goes by what was
+// fetched last, which after pit's own fetch is everything, so pit looks itself (see hadUpstream). With an expected value given, git compares
+// that.
+func forcing(opts []string) int {
+	force, lease := false, noForce
+	for _, o := range opts {
+		switch {
+		case o == "-f" || o == "--force":
+			force = true
+		case o == "--no-force":
+			force = false
+		case o == "--no-force-with-lease":
+			lease = noForce
+		case hasOpt([]string{o}, "--force-with-lease") && strings.Contains(o, ":"):
+			lease = forceAny
+		case hasOpt([]string{o}, "--force-with-lease"):
+			lease = max(lease, forceOwn)
+		}
+	}
+	if force {
+		return forceAny
+	}
+	return lease
+}
+
+// hadUpstream reports whether the branch once had the commit that its upstream is at, going by the branch's reflog; if not, that commit is
+// somebody else's. It is what git's --force-if-includes checks, but that looks for the upstream's branch name here.
+func hadUpstream(r *workspace.Repo, branch string) bool {
+	was, err := git.Output(r.Dir, "reflog", "show", "--format=%H", "refs/heads/"+branch, "--")
+	if err != nil || was == "" {
+		return false
+	}
+	revs := "@{upstream}\n^" + strings.ReplaceAll(was, "\n", "\n^") + "\n"
+	foreign, err := git.Input(r.Dir, revs, "rev-list", "--ignore-missing", "-n", "1", "--stdin")
+	return err == nil && foreign == ""
+}
+
 // pushRepos is pit push in the repos, once the options are checked (pushOptions) and the repos fetched: the plan, the questions, the
 // pushes. It returns the steps pushed.
 func pushRepos(w *workspace.Workspace, p *parsed, repos []*workspace.Repo) ([]pushStep, error) {
@@ -274,9 +411,7 @@ func pushRepos(w *workspace.Workspace, p *parsed, repos []*workspace.Repo) ([]pu
 		}
 		return w.Config.Settings.AskBeforePush(r.Ext.Groups)
 	}
-	force := slices.ContainsFunc(p.opts, func(o string) bool {
-		return o == "-f" || o == "--force" || strings.HasPrefix(o, "--force-with-lease") || strings.HasPrefix(o, "--force-if-includes")
-	})
+	force := forcing(p.opts)
 	statuses := readStatuses(targetsOf(repos))
 	tags := findNewTags(statuses)
 
@@ -303,16 +438,34 @@ func pushRepos(w *workspace.Workspace, p *parsed, repos []*workspace.Repo) ([]pu
 		case s.Unborn:
 			continue
 		case s.Upstream != "" && !s.UpstreamGone:
-			if s.Ahead == 0 && len(nt.onBranch) == 0 {
+			// Without commits of its own, a branch is just behind, unless it was set back from where the upstream is. Forcing that push takes
+			// the upstream back as well.
+			had := s.Behind > 0 && force != noForce && hadUpstream(r, s.Branch)
+			if s.Ahead == 0 && !had && len(nt.onBranch) == 0 {
 				continue
 			}
-			st := pushStep{repo: r, branch: s.Branch, remote: tagRemote(s), tags: nt.onBranch}
-			if s.Ahead > 0 {
-				st.dest, st.commits = s.Upstream, logLines(r, "@{upstream}..HEAD")
-				st.mergeRef, _ = git.Output(r.Dir, "config", "--get", "branch."+s.Branch+".merge")
-				if s.Behind > 0 && !force {
-					st.blocked = fmt.Sprintf("%s and %s have diverged (↑%d ↓%d); pit pull first", s.Branch, s.Upstream, s.Ahead, s.Behind)
+			remote, ref := upstreamOf(s)
+			if remote == "." {
+				if r.HasRemotes() {
+					ui.Note("%s: skipped, the upstream %s of %s is a branch of the repo itself; git push -u publishes %s", r.Label(),
+						s.Upstream, s.Branch, s.Branch)
 				}
+				continue
+			}
+			st := pushStep{repo: r, branch: s.Branch, remote: remote, ref: ref, tags: nt.onBranch}
+			if s.Ahead > 0 || had {
+				st.dest, st.commits = s.Upstream, logLines(r, "@{upstream}..HEAD")
+			}
+			switch {
+			case !st.pushesBranch() || s.Behind == 0:
+			case force == noForce:
+				st.blocked = fmt.Sprintf("%s and %s have diverged (↑%d ↓%d); pit pull first", s.Branch, s.Upstream, s.Ahead, s.Behind)
+			case force == forceOwn && !had:
+				st.blocked = fmt.Sprintf("%s has commits that %s never had, which --force-with-lease protects; pit pull brings them here, "+
+					"pit push --force drops them", s.Upstream, s.Branch)
+			}
+			if st.pushesBranch() && force != noForce {
+				st.drops = logLines(r, "HEAD..@{upstream}")
 			}
 			steps = append(steps, st)
 			continue
@@ -340,7 +493,7 @@ func pushRepos(w *workspace.Workspace, p *parsed, repos []*workspace.Repo) ([]pu
 			ui.Note("%s: skipped, %s has no upstream and there is no remote 'origin'", r.Label(), s.Branch)
 			continue
 		}
-		st := pushStep{repo: r, branch: s.Branch, remote: "origin", tags: nt.onBranch}
+		st := pushStep{repo: r, branch: s.Branch, remote: "origin", ref: "refs/heads/" + s.Branch, tags: nt.onBranch}
 		commits := logLines(r, "HEAD", "--not", "--remotes=origin")
 		if len(commits) > 0 || !git.OK(r.Dir, "rev-parse", "-q", "--verify", "refs/remotes/origin/"+s.Branch) {
 			st.dest, st.setUp, st.commits = "origin/"+s.Branch, true, commits
@@ -373,9 +526,16 @@ func pushRepos(w *workspace.Workspace, p *parsed, repos []*workspace.Repo) ([]pu
 				line += "  " + ui.Red("(can't push)")
 			}
 			fmt.Println(line)
-			for _, c := range st.commits {
-				hash, subject, _ := strings.Cut(c, " ")
-				fmt.Println("  " + ui.Yellow(hash) + " " + subject)
+			list := func(indent string, commits []string) {
+				for _, c := range commits {
+					hash, subject, _ := strings.Cut(c, " ")
+					fmt.Println(indent + ui.Yellow(hash) + " " + subject)
+				}
+			}
+			list("  ", st.commits)
+			if len(st.drops) > 0 {
+				fmt.Println("  " + ui.Red("drops "+ui.Plural(len(st.drops), "commit")+" of "+st.dest+":"))
+				list("    ", st.drops)
 			}
 		}
 		if len(st.tags) > 0 {
@@ -479,16 +639,22 @@ type newTags struct {
 	err       error
 }
 
+// upstreamOf returns the remote and the branch there that a repo's current branch has as its upstream, e.g. origin and refs/heads/main. The
+// remote is "." for a branch of the repo itself.
+func upstreamOf(s repoStatus) (remote, ref string) {
+	out, _ := git.Output(s.repo.Dir, "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", "refs/heads/"+s.Branch)
+	remote, ref, _ = strings.Cut(out, "\x00")
+	return remote, ref
+}
+
 // tagRemote returns the remote pit push sends a repo's tags to, along with its branch: the upstream's remote, or origin if the branch has
 // no upstream; "" if there is no such remote (or the upstream is in the repo itself).
 func tagRemote(s repoStatus) string {
 	remote := "origin"
 	if s.Upstream != "" && !s.UpstreamGone {
-		if rm, err := git.Output(s.repo.Dir, "config", "--get", "branch."+s.Branch+".remote"); err == nil && rm != "" {
-			remote = rm
-		}
+		remote, _ = upstreamOf(s)
 	}
-	if !git.OK(s.repo.Dir, "remote", "get-url", remote) {
+	if remote == "" || !git.OK(s.repo.Dir, "remote", "get-url", remote) {
 		return ""
 	}
 	return remote
@@ -513,8 +679,8 @@ func lookupNewTags(s repoStatus) newTags {
 	if s.err != nil || s.Detached || s.Unborn || !r.HasRemotes() {
 		return newTags{}
 	}
-	local, err := git.Output(r.Dir, "tag", "--list", "--sort=version:refname")
-	if err != nil || local == "" {
+	local, err := tagNames(r, "--sort=version:refname")
+	if err != nil || len(local) == 0 {
 		return newTags{err: err}
 	}
 	nt := newTags{remote: tagRemote(s)}
@@ -532,9 +698,12 @@ func lookupNewTags(s repoStatus) newTags {
 			onRemote[strings.TrimPrefix(ref, "refs/tags/")] = true
 		}
 	}
-	merged, _ := git.Output(r.Dir, "tag", "--merged", "HEAD")
-	onBranch := strings.Split(merged, "\n")
-	for _, t := range strings.Split(local, "\n") {
+	onBranch, err := tagNames(r, "--merged=HEAD")
+	if err != nil {
+		nt.err = err
+		return nt
+	}
+	for _, t := range local {
 		switch {
 		case onRemote[t]:
 		case slices.Contains(onBranch, t):
@@ -544,6 +713,18 @@ func lookupNewTags(s repoStatus) newTags {
 		}
 	}
 	return nt
+}
+
+// tagNames returns the names of the repo's tags that git for-each-ref lists with the options. Unlike git tag, that has no output for people,
+// such as columns.
+func tagNames(r *workspace.Repo, opts ...string) ([]string, error) {
+	// sorted by version, v1.0.0-rc1 comes before v1.0.0
+	args := []string{"-c", "versionsort.suffix=-", "for-each-ref", "--format=%(refname:strip=2)"}
+	out, err := git.Output(r.Dir, append(append(args, opts...), "refs/tags")...)
+	if err != nil || out == "" {
+		return nil, err
+	}
+	return strings.Split(out, "\n"), nil
 }
 
 // notPushed makes pit exit with an error when repos were left out because of a problem, so the push doesn't look complete.

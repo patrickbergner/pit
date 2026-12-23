@@ -6,15 +6,24 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/patrickbergner/pit/internal/git"
 )
 
 func TestMain(m *testing.M) {
+	if real := os.Getenv("PIT_TEST_GERMAN_GIT"); real != "" && strings.HasPrefix(filepath.Base(os.Args[0]), "git") {
+		os.Exit(germanGit(real, os.Args[1:]))
+	}
 	if os.Getenv("PIT_TEST_AS_PIT") == "1" {
 		if os.Getenv("PIT_TEST_TERMINAL") == "1" { // as if stdout were a terminal, for the pager
 			stdoutTerminal = func() bool { return true }
@@ -25,6 +34,61 @@ func TestMain(m *testing.M) {
 		os.Exit(run(os.Args[1:]))
 	}
 	os.Exit(m.Run())
+}
+
+// germanGit is the test binary as a git with German messages: it runs the real one and translates what git clean -n says, as git itself does
+// unless LC_ALL=C asks for English. With PIT_TEST_ALWAYS_GERMAN=1, nothing can make it speak English.
+func germanGit(real string, args []string) int {
+	cmd := exec.Command(real, args...)
+	var out bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if slices.Contains(args, "clean") && (os.Getenv("LC_ALL") != "C" || os.Getenv("PIT_TEST_ALWAYS_GERMAN") == "1") {
+		cmd.Stdout = &out
+	}
+	err := cmd.Run()
+	os.Stdout.Write(regexp.MustCompile(`(?m)^Would remove (.*)$`).ReplaceAll(out.Bytes(), []byte("Würde $1 löschen")))
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode()
+	} else if err != nil {
+		return 127
+	}
+	return 0
+}
+
+// germanGitEnv is the environment for a pit that finds germanGit as git.
+func (s *sandbox) germanGitEnv() []string {
+	s.t.Helper()
+	real, err := git.Path()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	bin := s.path("german/git" + filepath.Ext(exe))
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		s.t.Fatal(err)
+	}
+	if os.Link(exe, bin) != nil { // on another volume
+		in, err := os.Open(exe)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		defer in.Close()
+		out, err := os.OpenFile(bin, os.O_CREATE|os.O_WRONLY, 0o755)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			s.t.Fatal(err)
+		}
+		if err := out.Close(); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	return []string{"PIT_TEST_GERMAN_GIT=" + real, "PATH=" + filepath.Dir(bin) + string(os.PathListSeparator) + os.Getenv("PATH")}
 }
 
 type sandbox struct {
